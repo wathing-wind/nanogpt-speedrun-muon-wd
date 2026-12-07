@@ -1,0 +1,1244 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.05cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18,/pgf/number format/1000 sep={}}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[hidelinks]{hyperref}
+\setlist{nosep,leftmargin=1.5em}
+\setlength{\parskip}{3pt}
+\captionsetup{font=small,labelfont=bf}
+
+\definecolor{c1}{HTML}{2B6CB0}
+\definecolor{c2}{HTML}{C05621}
+\definecolor{c3}{HTML}{2F855A}
+\definecolor{c4}{HTML}{805AD5}
+\definecolor{cgray}{HTML}{718096}
+
+\newcommand{\cmark}{\checkmark}
+\newcommand{\xmark}{$\times$}
+
+\title{\textbf{Reaching the NanoGPT Speedrun Target 35\% Faster on Four H100s and 57\% Faster on Four Ascend 910Cs}\\[4pt]
+\large ME2605 Training Neural Networks, final project report}
+\author{Zilong Zhou \quad 260010018}
+\date{Fall 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+I start from record \#5 of the modded NanoGPT speedrun and ask how much faster it can reach a FineWeb validation loss of 3.28
+on four accelerators, and why the changes that help actually work. On four H100 GPUs the baseline needs 1535\,s; on four
+Ascend 910C NPUs (8 dies) the official NPU port needs $4872\pm3$\,s. In a first stage I keep the training mathematics fixed and
+make each step cheaper (shape-batched and distributed Newton--Schulz for Muon, communication tuning, and on the NPU the
+fused CANN operators). In a second stage I need fewer steps, by combining four tricks from later records with decoupled weight
+decay on the Muon matrices. The final recipe reaches the target in every run: 1006\,s on H100 (34.5\% faster, 6/6 runs) and
+2143\,s on Ascend 910C (56.0\% faster, 5/5 runs), with 3600-step variants at 986\,s and 2083\,s.
+
+The part I find most interesting is the weight decay. Added alone to the unchanged record \#5 recipe it saves about 300 of
+5100 steps on both platforms, its benefit comes from the MLP matrices and not from attention, and the run with decay is
+\emph{behind} for the first 80\% of training and only overtakes after the warm-down starts. Layer-wise weight norms measured on both
+platforms, and singular values and gradient norms measured on the NPU, fit an effective learning rate explanation: without decay the MLP
+weight norm keeps growing and the relative update shrinks, and simply raising the MLP learning rate does not undo this, because
+the norm grows along with it. Switching the decay on only in parts of the run (three runs per window) shows that it has to act
+while the learning rate is still high: decay only before the warm-down recovers about 80\% of the gain, decay only in the
+warm-down about a third, because its strength falls with the learning rate. The decay rescales the MLP matrices without changing the shape of their spectrum. A two-layer model reproduces the norm
+mechanics and shows that Muon's momentum is why the norm settles several times higher than the simple formula predicts;
+changing that momentum on the GPT-2 shows the limit of the explanation, since a larger relative step with less momentum is worse. The NPU port also showed that three
+systems choices reverse between the two accelerators; the most important is that a float32 logit soft-cap, harmless on H100,
+costs 204\,ms per step on the NPU and would erase the whole second stage unless it is computed in bfloat16.
+\end{abstract}
+
+\section{Introduction}
+
+The modded NanoGPT speedrun~\cite{moddednanogpt} asks a simple question: how fast can a GPT-2 sized model be trained on
+FineWeb until its validation loss falls to 3.28? The model size, the data and the target are fixed, so all progress has
+to come from the training procedure and the implementation. Over two years the community has pushed the time on eight H100
+GPUs from 45 minutes to well under two minutes. The newest records combine dozens of tricks, are tuned for eight GPUs and
+leave almost no room for a course project. For this reason I chose an intermediate record as my starting point.
+
+Record \#5 from October 2024, called ModernArch, already contains the main ideas that made the early speedrun fast. It
+trains the hidden matrices with the Muon optimiser~\cite{jordan2024muon}, uses a squared ReLU in the MLP, normalises queries
+and keys, uses rotary position embeddings and initialises the output projections at zero. On my hardware it needs about
+25.6 minutes. The goal set by the course is to reach the same loss at least 10\% faster.
+
+I split the work into two stages. In the first stage I profile one training step and remove overhead without touching the
+mathematics of training. In the second stage I change the optimisation so that fewer steps are needed. For the second stage
+I use some ideas that later records introduced, and I state for each one where it comes from. I add weight decay on the
+Muon matrices, which I started from an argument about the growth of the weight norm under Muon, and I analyse on which
+matrices it matters. Throughout the project I treated run-to-run noise as a first-class problem, because many of the effects
+I measured are only two or three times larger than the noise of a single run.
+
+The main results are:
+\begin{itemize}
+  \item On four H100s, Stage~1 alone gives an 11.8\% faster run with identical training mathematics (Section~\ref{sec:stage1}),
+        and the full recipe reaches 3.28 in 1006\,s in six of six runs (34.5\% faster) and in 986\,s (35.8\% faster) with a
+        thinner margin (Section~\ref{sec:final}).
+  \item Muon weight decay alone, added to the unchanged baseline recipe, brings the time from 1355\,s to 1260\,s on H100 and
+        from 2636\,s to 2480\,s on Ascend 910C. Its benefit comes from the MLP matrices; decay on attention alone is worth
+        nothing (Section~\ref{sec:wd}).
+  \item Migrating the full workflow to four Ascend 910C NPUs (8 dies) reveals three clear hardware reversals against H100
+        (micro-batch size, DDP bucket sensitivity, and bfloat16 soft-capping), cuts training time from 4872\,s to 2636\,s in
+        Stage~1 ($-45.9\%$, 3/3 runs) and to 2143\,s / 2083\,s in Stage~2 ($-56.0\%$ / $-57.2\%$, 5/5 runs each, $p<0.004$),
+        and reproduces the MLP weight-norm measurements to about 1\% (Section~\ref{sec:npu}).
+  \item Switching the decay on only in parts of the run (three runs each) shows that it matters during the constant
+        learning rate phase, although the loss gain only appears in the warm-down. The decay leaves the singular value spectrum of the MLP unchanged, a two-layer toy model reproduces the
+        norm mechanics, and a scan of Muon's momentum shows where the effective learning rate explanation stops
+        (Section~\ref{sec:timing}).
+  \item Several reasonable ideas did not help, including a 1-sqrt learning rate decay, z-loss, weight averaging, fewer or more
+        Newton--Schulz iterations, batch size warm-up, and Python-level chunked head recomputation on NPU
+        (Sections~\ref{sec:negative} and~\ref{sec:npu}).
+\end{itemize}
+
+\section{Task, baseline and how I measure}\label{sec:setup}
+
+\paragraph{Model and data.} The model is a 12-layer transformer with width 768, six attention heads and a 50{,}304 token
+vocabulary whose input embedding is tied to the output layer, 124M parameters in total. Training data are the GPT-2 tokenised
+FineWeb shards of the speedrun. Validation uses the first 10.5M tokens of the FineWeb validation set, exactly as in the record.
+Each step processes 512 sequences of 1024 tokens, about 0.5M tokens. The baseline trains for 5100 steps with a trapezoidal
+learning rate schedule: no warm-up, a constant phase, and a linear decay to zero over the last 1450 steps. The matrices inside
+the transformer blocks are trained by Muon with learning rate $3.6\times10^{-4}$ and momentum 0.95. The tied embedding and
+output layer are trained by Adam with learning rate 0.0036.
+
+\paragraph{Hardware.} All timed runs use one node with four NVIDIA H100 80GB SXM GPUs connected by NVLink, on the SenseCore
+cloud of the university, in the NGC PyTorch 25.06 container (PyTorch 2.8). The record was set on eight GPUs. To keep the
+mathematics unchanged I keep the global batch at 512 sequences, so each of my four GPUs processes 64 sequences twice with
+gradient accumulation. A separate single H100 was used for profiling and for quick quality checks, where the same global batch
+is reached with gradient accumulation.
+
+\paragraph{Timing.} I follow the timing rule of the record: the clock measures training only, it excludes validation and the
+first ten steps, which contain the \texttt{torch.compile} warm-up. The cluster is shared and jobs were often suspended without
+warning, sometimes several times during one run. I therefore wrote a resumable version of the training script. It saves a
+checkpoint every 500 steps that contains the model, both optimiser states, the step counter and the position in the data, and
+it restores the training clock after a restart. The first steps after a restart recompile the model and are not timed, in the
+same way as the first ten steps of a fresh run. In a test where I interrupted a run on purpose, the validation loss right
+after resuming was identical to the value before the interruption.
+
+\paragraph{Baseline.} Three runs of the unchanged record \#5 gave
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+run & final val loss & training time & time per step \\
+\midrule
+1 & 3.2797 & 1526.6\,s & 299.9\,ms \\
+2 & 3.2777 & 1542.3\,s & 303.0\,ms \\
+3 & 3.2811 & 1537.5\,s & 302.1\,ms \\
+\midrule
+mean & 3.2795 & $1535\pm8$\,s & 301.7\,ms \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+So the baseline reaches the target at the end of training by a margin of only 0.0005. All speed-ups below are measured
+against 1535\,s.
+
+\paragraph{When do I accept a result?} Early on I saw that the final loss of the same configuration varies by about
+$\pm0.0025$ (one standard deviation) between runs on four GPUs. The data order is fixed, but the initialisation is random and the
+reductions on the GPU are not deterministic. Many of the changes I tested move the final loss by a similar amount. I therefore used a strict rule:
+a configuration counts only if at least three runs were made and \emph{every} run reached 3.28. Runs that were interrupted and
+resumed count like all other runs. I never removed a run from a set because it was bad. In Section~\ref{sec:final} I also
+report the one-sided $t$-test that the speedrun itself uses for new records, which asks whether the mean loss is below 3.28
+with $p<0.01$.
+
+\section{Where does a step spend its time?}\label{sec:profile}
+
+Before changing anything I measured one training step. I loaded the model and the optimiser from the record script and timed
+each part on one GPU doing the per-GPU work of the four-GPU run, and I used \texttt{torch.profiler} to break down the
+kernels.
+
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+part of one step (one GPU, 2 micro batches of 64) & time \\
+\midrule
+forward and backward pass & $\approx 280$\,ms \\
+Muon step, 72 matrices & 19--36\,ms, varies a lot \\
+Adam step for the embedding & 0.5\,ms \\
+\midrule
+whole step & $\approx 300$\,ms \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Inside the forward and backward pass, matrix multiplications take about 54\% of the time, fused element-wise operations,
+normalisation and the cross entropy about 32\%, and attention about 12\%. The real four-GPU run takes 302\,ms per step,
+close to the single-GPU estimate, so communication is mostly hidden behind computation. Later, once the step had become
+faster, a four-GPU step still took about 5\% longer than one GPU doing the same per-GPU work, which is what the
+communication changes below address.
+
+Two observations stood out. First, Muon costs 6 to 12\% of the step, and its time jumps around between repetitions. Muon
+orthogonalises each of the 72 hidden matrices separately with five Newton--Schulz iterations. Each iteration consists of three
+small matrix products and some element-wise work, so one optimiser step launches thousands of small kernels, and every one of
+the four GPUs repeats exactly the same work. This looked launch bound rather than compute bound. Second, gradient
+accumulation splits each step into two smaller forward and backward passes, which is not necessary on 80GB GPUs.
+
+\section{Stage 1: cheaper steps with the same mathematics}\label{sec:stage1}
+
+\paragraph{Batched and distributed Newton--Schulz.} The 72 matrices of the model come in only three shapes: 48 matrices of
+$768\times768$ (queries, keys, values and attention outputs), 12 of $3072\times768$ and 12 of $768\times3072$ (the two MLP
+layers). I group the momentum-updated gradients by shape, stack each group into one tensor and run the same quintic
+Newton--Schulz iteration on the whole stack with batched matrix products. Each matrix is still normalised by its own
+Frobenius norm and receives the same update scale, so the algorithm is unchanged. On top of this, each of the four GPUs
+orthogonalises only a quarter of every group and the results are exchanged with one \texttt{all\_gather}. Record \#6 later
+distributed Muon over GPUs in a similar spirit, but processed the matrices one by one; the batching by shape is my own
+implementation. In isolation, the optimiser step went from 28.3\,ms to 7.9\,ms.
+
+Because Newton--Schulz runs in bfloat16, I checked that batching does not change the numerics. I compared both versions with
+the same iteration run in float32. The relative error is 1.6 to 1.7\% for the original code and 1.5 to 1.7\% for the batched
+code. The difference between the two is ordinary bfloat16 rounding.
+
+\paragraph{One micro batch instead of two.} With 80GB of memory a micro batch of 128 sequences fits (peak 59GB), so on four
+GPUs the step needs no gradient accumulation and the global batch is still 512. This reduced the forward and backward time
+from 280 to 258\,ms. Interestingly, on its own it did not help much, because the original per-matrix Muon became slower and
+noisier. Only together with the batched Muon did the step become clearly faster: on one GPU the step went from 305--329\,ms
+to 268--270\,ms.
+
+A full four-GPU run with these two changes reached 3.2782 in 1388.5\,s, 9.6\% faster than the baseline and just short of the
+10\% goal.
+
+\paragraph{Communication and host synchronisation.} The remaining gap between one and four GPUs pointed to communication. I
+looked through the training loop for places where the CPU has to wait for the GPU or where communication is split into many
+small pieces, and I made each of them switchable:
+\begin{itemize}
+  \item the training loss was copied to the CPU with \texttt{.item()} after every step, which stalls the CPU each time; I read
+        it every 50 steps instead;
+  \item DDP copies every gradient into its communication buckets; with \texttt{gradient\_as\_bucket\_view} the gradients live
+        directly in the buckets;
+  \item the size of the DDP buckets, 25MB by default, decides how many all-reduce calls are made;
+  \item the Muon momentum update was three tiny operations per matrix; I replaced them by \texttt{\_foreach} operations over
+        each shape group, which compute the same arithmetic;
+  \item the data loader copied batches from pageable memory, which is synchronous.
+\end{itemize}
+I tested these with 400-step runs on four GPUs, timing steps 10 to 400 with explicit synchronisation. Each small switch saved
+about 1\%. The pinned-memory data loader did nothing: a first measurement suggested it made things slower, but a repetition
+showed that this was an outlier. The bucket size turned out to be the most important lever. Figure~\ref{fig:bucket} shows the
+sweep: larger buckets mean fewer and larger all-reduce calls that overlap better with the backward pass, and the gain flattens
+out above 200MB.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.62\linewidth,height=5.2cm,xmode=log,log basis x=2,
+  xtick={25,50,100,200,400},xticklabels={25,50,100,200,400},
+  xlabel={DDP bucket size (MB)},ylabel={time per step (ms)},ymin=262,ymax=277,
+  grid=major,grid style={gray!20},legend style={font=\footnotesize,at={(0.98,0.97)},anchor=north east}]
+\addplot[c1,thick,mark=*] coordinates {(25,271.1) (50,268.0) (100,266.5) (200,264.6) (400,264.1)};
+\addlegendentry{all switches on}
+\addplot[cgray,dashed,thick,domain=22:450] {275.3};
+\addlegendentry{control, 25MB, no switches}
+\end{axis}
+\end{tikzpicture}
+\caption{Time per step on four GPUs as a function of the DDP bucket size, with the other overhead switches on. The value at
+100MB is the mean of three repetitions, the control is the mean of three. Steps 10 to 400 of short runs.}
+\label{fig:bucket}
+\end{figure}
+
+\paragraph{A negative result about attention kernels.} In a micro-benchmark on our shapes, the cuDNN attention kernel was
+1.6 times faster than FlashAttention-2 for forward plus backward, and it was 3.8\% faster per training step with the pip
+release of PyTorch. However, a full run in the NGC container showed no gain. When I profiled the container I found that its
+PyTorch build already selects cuDNN attention by default, so the baseline had been using it all along. On the way I also found
+that the global switches \texttt{enable\_flash\_sdp(False)} and similar do not select cuDNN but silently fall back to the
+slow reference kernel; only the \texttt{sdpa\_kernel} context manager selects cuDNN reliably under \texttt{torch.compile}.
+
+\paragraph{Result of Stage 1.} With batched and distributed Muon, a micro batch of 128, a 200MB bucket size,
+\texttt{gradient\_as\_bucket\_view}, fused momentum and reading the loss every 50 steps, three runs of 5100 steps reached
+3.2770, 3.2747 and 3.2749 in 1347, 1363 and 1354\,s. That is $1355\pm8$\,s, an 11.8\% reduction, with the same training
+mathematics. The time per step fell from 302 to 265\,ms. The final loss is even slightly lower than the baseline's, which is
+within noise, as expected for identical mathematics.
+
+\section{Stage 2: fewer steps}\label{sec:stage2}
+
+Stage 1 cannot go much further: the forward and backward pass is now more than 90\% of the step. The second stage
+therefore asks how many of the 5100 steps are really needed. I first tried the obvious things and they mostly failed, which
+was instructive.
+
+\subsection{Cutting steps and raising learning rates}
+
+Simply cutting the schedule from 5100 to 4700 steps, with the warm-down shortened proportionally, raised the final loss from
+3.2755 to 3.2884. A larger Muon learning rate should in principle make up for fewer steps. At 4700 steps, a Muon learning
+rate 1.3 times larger recovered only 0.003, and raising the Adam learning rate as well or lengthening the warm-down did not
+help. At 4900 steps, a multiplier of 1.3 gave 3.2820 on one GPU and 1.8 gave 3.2837 on four GPUs. The 1.5 setting was run
+three times on four GPUs (3.2781, 3.2822, 3.2803) and once on one GPU (3.2827). The first of these runs passed the target and looked like a 15.5\% improvement, but
+it was a lucky draw. This was the first time I saw how dangerous single runs are here, and it is the reason for the
+acceptance rule in Section~\ref{sec:setup}. I also tried a half-size global batch of 256 sequences for 8000 steps on one GPU
+to see whether smaller batches are more token efficient here. It ended at 3.2991, far from the target.
+
+The lesson is that the baseline's learning rates are already well tuned for its schedule. To need fewer steps, something in
+the optimisation itself has to change.
+
+\subsection{Logit soft-capping}
+
+Soft-capping replaces each output logit $z$ by $c\tanh(z/c)$, so no logit can exceed $c$ in absolute value. It was used in
+Gemma~2~\cite{gemma2} and entered the speedrun in record \#9 with $c=30$; record \#18 later lowered it to 15. My motivation was
+the output layer: it maps 768 features to 50{,}304 logits, its weight is shared with the input embedding, and early in
+training a few logits can grow quickly and make the softmax overconfident, which makes the gradient for the output layer
+poorly scaled. Capping keeps the logits in a bounded range and saturates the gradient of the largest ones.
+
+With $c=30$ the final loss at 4700 steps fell from 3.2884 to 3.2808 for a step time cost of about 2\%. Three runs at 4900 steps
+gave 3.2765, 3.2753 and 3.2771 in $1314\pm3$\,s, a 14.4\% reduction. I then tried smaller caps on one GPU at 4700 steps: $c=10$ and
+15 gave 3.2805 and 3.2781, against 3.2808 for $c=30$ on four GPUs. Since one-GPU and four-GPU runs of the same setting usually
+agree within about 0.002, I used $c=15$ from then on.
+
+\paragraph{Why does it help? A comparison with z-loss.} A natural question is whether soft-capping just keeps the softmax
+normaliser small, which is what the z-loss of PaLM~\cite{palm} does by adding $10^{-4}\,(\log Z)^2$ to the training loss.
+If that were the mechanism, z-loss should be able to replace the cap. I ran three single-GPU runs that differ only in this
+choice, with momentum warm-up and the tuned output learning rate described below, all at 4400 steps:
+
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+output layer & final val loss \\
+\midrule
+neither cap nor z-loss & 3.2886 \\
+z-loss $10^{-4}$ only & 3.2898 \\
+soft-cap 15 only & 3.2782 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+z-loss alone did nothing, and on top of the cap it did not help either (3.2775 against 3.2757--3.2760 on four GPUs) while it
+cost 4\% more time per step for an extra log-sum-exp over the vocabulary. My reading is that z-loss only constrains $\log Z$,
+that is, a shift of all logits together, but does not limit how far the largest logits rise above the rest. The cap acts on
+exactly that spread: it limits the confidence of individual predictions and saturates their gradients. So the benefit of
+soft-capping is not about the normaliser.
+
+The validation curves in Figure~\ref{fig:dyn} (left) add a second observation. The advantage of the cap is largest at the start
+of training, 0.05 at step 250 and 0.03 at step 1000, and shrinks steadily to 0.011 at the end. This supports the original
+motivation: the cap matters most early on, when the output layer is still poorly calibrated and the logits can grow quickly.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[name=a,width=0.48\linewidth,height=5.3cm,xlabel={step},ylabel={loss difference to reference},
+  xmin=250,xmax=4400,ymin=-0.03,ymax=0.056,scaled y ticks=false,
+  yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=2},
+  grid=major,grid style={gray!20},title={\small soft-cap 15 as reference},
+  legend style={font=\scriptsize,at={(0.98,0.97)},anchor=north east}]
+\addplot[c2,thick] coordinates {(250,0.0474) (375,0.0405) (500,0.0364) (625,0.0320) (750,0.0312) (875,0.0309) (1000,0.0296) (1125,0.0277) (1250,0.0274) (1375,0.0267) (1500,0.0254) (1625,0.0247) (1750,0.0231) (1875,0.0222) (2000,0.0214) (2125,0.0204) (2250,0.0198) (2375,0.0196) (2500,0.0179) (2625,0.0185) (2750,0.0177) (2875,0.0169) (3000,0.0173) (3125,0.0162) (3250,0.0152) (3375,0.0149) (3500,0.0141) (3625,0.0132) (3750,0.0135) (3875,0.0126) (4000,0.0120) (4125,0.0113) (4250,0.0108) (4375,0.0104) (4400,0.0104)};
+\addlegendentry{no cap}
+\addplot[c4,thick,dashed] coordinates {(250,0.0524) (375,0.0411) (500,0.0364) (625,0.0331) (750,0.0332) (875,0.0323) (1000,0.0278) (1125,0.0279) (1250,0.0265) (1375,0.0262) (1500,0.0249) (1625,0.0233) (1750,0.0224) (1875,0.0221) (2000,0.0217) (2125,0.0209) (2250,0.0196) (2375,0.0197) (2500,0.0186) (2625,0.0197) (2750,0.0183) (2875,0.0186) (3000,0.0172) (3125,0.0170) (3250,0.0167) (3375,0.0156) (3500,0.0154) (3625,0.0146) (3750,0.0148) (3875,0.0139) (4000,0.0131) (4125,0.0127) (4250,0.0121) (4375,0.0117) (4400,0.0116)};
+\addlegendentry{z-loss instead of cap}
+\addplot[black,thin,domain=250:4400] {0};
+\end{axis}
+\begin{axis}[at={(a.east)},anchor=west,xshift=1.1cm,width=0.48\linewidth,height=5.3cm,xlabel={step},
+  xmin=250,xmax=4400,ymin=-0.03,ymax=0.056,scaled y ticks=false,
+  yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=2},
+  grid=major,grid style={gray!20},title={\small linear warm-down as reference},
+  legend style={font=\scriptsize,at={(0.98,0.97)},anchor=north east}]
+\addplot[c1,thick] coordinates {(250,0.0025) (375,0.0008) (500,0.0008) (625,0.0026) (750,0.0029) (875,0.0022) (1000,0.0015) (1125,0.0024) (1250,0.0024) (1375,0.0016) (1500,0.0001) (1625,-0.0002) (1750,-0.0003) (1875,0.0004) (2000,0.0009) (2125,0.0002) (2250,-0.0001) (2375,-0.0007) (2500,-0.0015) (2625,-0.0002) (2750,-0.0007) (2875,-0.0004) (3000,-0.0108) (3125,-0.0224) (3250,-0.0257) (3375,-0.0274) (3500,-0.0250) (3625,-0.0233) (3750,-0.0196) (3875,-0.0162) (4000,-0.0113) (4125,-0.0072) (4250,-0.0030) (4375,0.0003) (4400,0.0006)};
+\addlegendentry{1-sqrt warm-down}
+\addplot[black,thin,domain=250:4400] {0};
+\draw[dashed,cgray] (axis cs:2950,-0.03) -- (axis cs:2950,0.056);
+\end{axis}
+\end{tikzpicture}
+\caption{Differences in validation loss to a reference run along training, one GPU, 4400 steps, with momentum warm-up and output
+learning rate $\times1.5$ in all runs. Left: removing the cap or replacing it by z-loss. Right: a 1-sqrt instead of a linear
+warm-down; the dashed line marks the start of the warm-down at step 2950.}
+\label{fig:dyn}
+\end{figure}
+
+\subsection{Muon momentum warm-up}
+
+Record \#9 also introduced a warm-up of the Muon momentum from 0.85 to 0.95 over the first 300 steps. I think of it in the
+same way as a learning rate warm-up. Early in training the loss landscape changes quickly and the curvature is large, so a
+long momentum memory averages gradients that point in directions that are no longer relevant; a smaller momentum shortens
+the effective averaging window and lowers the effective step size at the start. On one GPU at 4700 steps it lowered the final
+loss from 3.2781 to 3.2716. With cap 15 and the warm-up, 4600 steps gave 3.2724, 3.2717 and 3.2729 on four GPUs in
+$1248\pm5$\,s, an 18.7\% reduction with a comfortable margin. A longer warm-up of 600 steps was no better.
+
+\subsection{Retuning the learning rates}
+
+After soft-capping changes the gradient scale of the output layer, its best learning rate may move. On one GPU at 4400 steps,
+an output-layer learning rate 1.5 times larger improved the final loss by 0.002 and a factor of 2 was worse. On four GPUs,
+4400 steps then gave 3.2760, 3.2757 and 3.2758 in $1194\pm14$\,s, a 22.2\% reduction. A Muon learning rate 1.2 times larger
+allowed 4300 steps, with three runs at 3.2792, 3.2778 and 3.2795 ($1171\pm9$\,s, 23.7\%); the margin was very thin. Larger
+Muon factors of 1.4 and 1.6 were worse. These two factors are small effects, and Section~\ref{sec:ablation} shows that they
+matter even less in the final configuration.
+
+\subsection{U-net skip connections}
+
+Record \#11 added skip connections in a U-net pattern~\cite{unet}: the output of block $i$ in the first half of the network is
+stored, and block $11-i$ in the second half, counting from zero, adds it to its input, multiplied by a learnable scalar that starts at one. The
+scalars are trained by Adam. The motivation, in terms of the lectures on signal propagation, is that the deep layers get a
+direct path to the features of the early layers, so information and gradients do not have to pass through all the blocks in
+between. The cost is about 1\% per step. On one GPU at 4400 steps, U-net skips lowered the final loss from 3.2782 to 3.2672,
+the largest single effect I found in this project. This allowed 4100 steps on four GPUs (3.2699, 3.2736, 3.2691; $1129\pm9$\,s,
+26.4\%).
+
+\subsection{A longer warm-down}
+
+With fewer steps, the fixed warm-down of 1450 steps had become a larger share of training. I tested 1200, 1450 and 1700 steps
+at 3900 total steps. 1200 and 1450 gave the same loss, 1700 was better by about 0.002, and 1700 steps made 3900 steps reliable.
+Five runs gave 3.2735, 3.2782, 3.2732, 3.2771 and 3.2786 in $1066\pm3$\,s, a 30.6\% reduction. Later, at 3600 steps with weight
+decay, I checked the warm-down length again on one GPU: 1400, 1700 and 2000 steps gave 3.2825, 3.2762 and 3.2830, so 1700 is a
+clear optimum. A single-GPU repetition of the 1700 setting gave 3.2769, so the single-GPU noise here is about 0.001 and the
+differences of 0.006 are real.
+
+\section{Decoupled weight decay on the Muon matrices}\label{sec:wd}
+
+\subsection{Motivation}
+
+Neither the baseline nor the configuration built so far uses weight decay on the hidden matrices. With Muon this seemed
+worth a closer look. Muon replaces the momentum $M$ of a weight matrix $W\in\mathbb{R}^{m\times n}$ by an approximately
+orthogonal matrix $O$ with the same singular vectors and all singular values close to one, and updates
+\[
+W \leftarrow W - \eta\, s\, O, \qquad s=\sqrt{\max(m,n)} .
+\]
+The size of the update is therefore fixed, $\|\eta s O\|_F\approx\eta\sqrt{mn}$, whatever the size of the gradient. If the
+successive updates are not aligned with $W$, the squared norm grows by roughly $\eta^2 mn$ every step, so $\|W\|_F$ keeps
+growing for the whole run, and the same update becomes a smaller and smaller relative change of the weight. The \emph{relative} step $\|\Delta W\|/\|W\|$, which acts as the effective learning
+rate, then shrinks over time. This is the same effect that the lectures discussed for scale-invariant layers with
+normalisation, where weight decay and the learning rate together decide the effective step size~\cite{vanlaarhoven2017,kosson2024}.
+
+Decoupled weight decay~\cite{loshchilov2019} counteracts this growth. With $W\leftarrow(1-\eta\lambda)W-\eta sO$, the norm
+approaches an equilibrium where the shrinking by the decay balances the growth by the updates:
+\[
+\|W\|_F^2 \approx (1-\eta\lambda)^2\|W\|_F^2 + \eta^2 mn
+\quad\Longrightarrow\quad
+\|W\|_F^2 \approx \frac{\eta\, mn}{2\lambda}, \qquad
+\frac{\|\Delta W\|_F}{\|W\|_F}\approx\sqrt{2\eta\lambda}.
+\]
+In equilibrium the relative step no longer shrinks, and it is set by $\eta\lambda$. With the Muon learning rate
+$\eta=4.3\times10^{-4}$ used here and $\lambda=0.8$, $\eta\lambda\approx3.5\times10^{-4}$. The squared norm relaxes towards its
+equilibrium at the rate $2\eta\lambda$, so the time scale is $1/(2\eta\lambda)\approx1450$ steps, about 40\% of the run. This
+also explains why the useful $\lambda$ is much larger than the 0.01 to 0.1 common for AdamW: it multiplies a very small
+learning rate. Section~\ref{sec:whymlp} checks this picture against measured weight norms.
+
+Weight decay on Muon is not new. It was used to scale Muon to large models in Moonlight~\cite{liu2025muon}, and later
+speedrun records added it as well (the medium track in February 2025, and a cautious variant~\cite{chen2025cautious} in
+record \#43 of November 2025). At the stage of record \#5, and in the early records whose tricks I borrowed, it is absent. I
+implemented it as a single multiplication $p\leftarrow(1-\eta\lambda)p$ applied to each shape group before the update, so its
+cost is negligible. Note that $\eta$ follows the learning rate schedule, so the decay also goes to zero during the warm-down.
+
+\subsection{Strength and step count}
+
+On one GPU, with the configuration of the previous section at 3700 steps, decay strengths $\lambda=0.2$, 0.4, 0.8 and 1.6 gave
+3.2810, 3.2735, 3.2708 and 3.2707 (Figure~\ref{fig:wdscan}, left). The gain saturates around 0.8. On four GPUs I moved the step
+count down step by step and only kept settings that passed the rule:
+
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+setting & steps & runs passing & mean val loss & mean time \\
+\midrule
+no decay & 3900 & 5/5 & 3.2761 & 1066\,s \\
+no decay & 3800 & 0/1 & 3.2810 & \\
+$\lambda=0.1$ & 3900 & 3/3 & 3.2742 & 1083\,s \\
+$\lambda=0.2$ & 3800 & 2/3 & 3.2793 & \\
+$\lambda=0.4$ & 3800 & 4/4 & 3.2718 & 1042\,s \\
+$\lambda=0.4$ & 3700 & 1/2 & 3.2769 & \\
+$\lambda=0.8$ & 3700 & 6/6 & 3.2725 & 1006\,s \\
+$\lambda=0.8$ & 3600 & 5/5 & 3.2756 & 986\,s \\
+$\lambda=0.8$ & 3500 & 0/1 & 3.2809 & \\
+$\lambda=1.6$ & 3700 & 1/1 & 3.2734 & \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+With $\lambda=0.8$ the run needs 200 to 300 fewer steps than without decay. A clean comparison at 3700 steps, with the
+complete final configuration with and without decay, gives a mean of 3.2725 over six runs with decay and 3.2864 over three
+runs without (3.2842, 3.2874, 3.2877), a difference of 0.014.
+
+\paragraph{Weight decay on the original recipe.} To check that the effect does not depend on the borrowed tricks, I added
+$\lambda=0.8$ to the Stage 1 configuration, which trains with exactly the mathematics of record \#5. At 4800 steps, three runs
+reached 3.2763, 3.2763 and 3.2748 in $1260\pm5$\,s, while the same configuration without decay ended at 3.2838 and
+missed the target; an earlier single-GPU run at 4800 steps without decay had also missed (3.2846). So weight decay alone saves at least 300 of the 5100 steps of the baseline and turns the 11.8\% of Stage 1
+into 17.9\%.
+
+\subsection{Weight decay hurts first and helps later}
+
+The validation curves show something that the final numbers hide. Figure~\ref{fig:wdgap} plots the difference in validation
+loss between the final configuration without and with weight decay, both at 3700 steps, for both runs without decay. For
+the first 3000 steps the run \emph{without} decay has the lower loss, by up to 0.019 at step 2000. Only after that does the run
+with decay catch up, and by the end it is ahead by 0.010 to 0.013. The largest disadvantage of the decay falls exactly at step
+2000, where the warm-down starts.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.8\linewidth,height=5.6cm,xlabel={step},
+  ylabel={$L_{\text{no decay}}-L_{\text{decay}}$},xmin=250,xmax=3700,ymin=-0.032,ymax=0.018,
+  yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=3},scaled y ticks=false,
+  grid=major,grid style={gray!20},legend style={font=\footnotesize,at={(0.02,0.03)},anchor=south west}]
+\addplot[c2,thick,mark=*,mark size=1.2pt] coordinates {(250,0.0138) (375,0.0003) (500,-0.0034) (625,-0.0059) (750,-0.0075) (875,-0.0081) (1000,-0.0112) (1125,-0.0135) (1250,-0.0124) (1375,-0.0155) (1500,-0.0157) (1625,-0.0155) (1750,-0.0179) (1875,-0.0191) (2000,-0.0192) (2125,-0.0194) (2250,-0.0178) (2375,-0.0149) (2500,-0.0140) (2625,-0.0118) (2750,-0.0095) (2875,-0.0080) (3000,-0.0041) (3125,-0.0007) (3250,0.0034) (3375,0.0065) (3500,0.0101) (3625,0.0131) (3700,0.0141)};
+\addlegendentry{no-decay run 1}
+\addplot[c4,thick,mark=square*,mark size=1.2pt] coordinates {(250,0.0080) (375,0.0012) (500,0.0032) (625,0.0004) (750,-0.0015) (875,-0.0023) (1000,-0.0054) (1125,-0.0075) (1250,-0.0070) (1375,-0.0091) (1500,-0.0101) (1625,-0.0094) (1750,-0.0122) (1875,-0.0137) (2000,-0.0136) (2125,-0.0144) (2250,-0.0121) (2375,-0.0104) (2500,-0.0097) (2625,-0.0077) (2750,-0.0058) (2875,-0.0039) (3000,-0.0002) (3125,0.0027) (3250,0.0065) (3375,0.0096) (3500,0.0134) (3625,0.0163) (3700,0.0173)};
+\addlegendentry{no-decay run 2}
+\addplot[black,thin,domain=250:3700] {0};
+\draw[dashed,cgray,thick] (axis cs:2000,-0.032) -- (axis cs:2000,0.018) node[pos=0.92,right,font=\footnotesize]{warm-down starts};
+\end{axis}
+\end{tikzpicture}
+\caption{Validation loss without weight decay minus validation loss with weight decay 0.8, final configuration at 3700 steps,
+four GPUs. Negative values mean that the run without decay is ahead. The run with decay is the fourth of its five
+repetitions.}
+\label{fig:wdgap}
+\end{figure}
+
+This pattern fits the effective learning rate view of Section~\ref{sec:wd}, and I find it the most convincing evidence for
+it. While the learning rate is constant, decay keeps the weight norms smaller, so every Muon update is a larger relative change.
+The run behaves as if it had a higher learning rate: it moves further and explores more, but it also sits higher on the
+loss because of the larger update noise. Without decay, the norms grow and the run effectively anneals on its own, which gives
+a lower loss in the middle of training but leaves less progress to be made when the real warm-down begins. Once the learning
+rate is brought down to zero, the extra distance covered during the stable phase pays off. The same shape, a weight decay run
+that is behind for most of training and only overtakes at the end, was reported for the later cautious weight decay
+record~\cite{chen2025cautious}. A practical consequence is that weight decay cannot be judged from the loss in the middle of a
+run; only the final loss after the warm-down tells whether it helps.
+
+\subsection{Which matrices need the decay?}\label{sec:split}
+
+The model has two kinds of Muon matrices: the square $768\times768$ matrices of attention and the rectangular
+$768\times3072$ matrices of the MLP. I made the decay strength separately configurable for the two kinds and repeated the
+comparison:
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+decay applied to & one GPU, 3600 steps & four GPUs, 3700 steps \\
+\midrule
+all matrices, $\lambda=0.8$ & 3.2762, 3.2769 & 3.2725 (mean of 6) \\
+MLP only & 3.2760 & 3.2800, 3.2731, 3.2723 (mean 3.2751) \\
+attention only & 3.2892 & 3.2870, 3.2855 (mean 3.2863) \\
+none & & 3.2864 (mean of 3) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Decay on the attention matrices alone is as good as no decay. Decay on the MLP alone recovers all of the gain on one GPU and
+about 80\% of it on four GPUs. I take this as clear evidence that the benefit comes mostly from the MLP.
+
+This suggested giving the MLP a stronger decay while keeping attention at 0.8. On one GPU at 3600 steps, an MLP decay of 0.8,
+1.6, 2.4, 3.2 and 4.8 gave 3.2766 (mean of two), 3.2748, 3.2735, 3.2715 and 3.2814 (Figure~\ref{fig:wdscan}, right). The loss
+keeps falling up to 3.2 and then rises sharply. On four GPUs, an MLP decay of 1.6 gave three runs at 3600 steps of 3.2780,
+3.2706 and 3.2711, a mean of 3.2732 against 3.2756 for 0.8 everywhere, in $997\pm14$\,s. A single four-GPU run with 2.4 at 3600
+steps gave 3.2704.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[name=a,width=0.47\linewidth,height=5.2cm,xmode=log,log basis x=2,
+  xtick={0.2,0.4,0.8,1.6},xticklabels={0.2,0.4,0.8,1.6},
+  xlabel={decay strength $\lambda$ (all matrices)},ylabel={final val loss},
+  ymin=3.268,ymax=3.284,yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=3},
+  grid=major,grid style={gray!20},title={\small one GPU, 3700 steps}]
+\addplot[c1,thick,mark=*] coordinates {(0.2,3.2810) (0.4,3.2735) (0.8,3.2708) (1.6,3.2707)};
+\addplot[red!70!black,dashed,domain=0.17:1.9] {3.28};
+\end{axis}
+\begin{axis}[at={(a.east)},anchor=west,xshift=1.3cm,width=0.47\linewidth,height=5.2cm,
+  xtick={0.8,1.6,2.4,3.2,4.8},
+  xlabel={MLP decay strength (attention fixed at 0.8)},
+  ymin=3.268,ymax=3.284,yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=3},
+  grid=major,grid style={gray!20},title={\small one GPU, 3600 steps}]
+\addplot[c2,thick,mark=square*] coordinates {(0.8,3.27655) (1.6,3.2748) (2.4,3.2735) (3.2,3.2715) (4.8,3.2814)};
+\addplot[c2,only marks,mark=o] coordinates {(0.8,3.2762) (0.8,3.2769)};
+\addplot[c3,only marks,mark=triangle*,mark size=3pt] coordinates {(1.6,3.2732) (2.4,3.2704)};
+\addplot[red!70!black,dashed,domain=0.5:5.1] {3.28};
+\end{axis}
+\end{tikzpicture}
+\caption{Left: final loss as a function of the Muon decay strength on all matrices. Right: final loss as a function of the
+decay on the MLP matrices only, with attention kept at 0.8; open circles are the two runs at 0.8, green triangles are four-GPU
+results (mean of three at 1.6, a single run at 2.4). The dashed line is the target 3.28.}
+\label{fig:wdscan}
+\end{figure}
+
+\paragraph{Could stronger MLP decay save another 100 steps?} With an MLP decay of 1.6 I tried 3500 steps on four GPUs. The
+first four runs gave 3.2697, 3.2721, 3.2700 and 3.2705, all with a margin of about 0.008, which would have been a 37\%
+reduction. The fifth run ended at 3.2822. That run was suspended and resumed five times, but earlier resumed runs had behaved
+normally, so I had no grounds to exclude it, and by my own rule this setting does not pass. Stronger decays did not fix it
+either: at 3400 steps an MLP decay of 2.4 passed in two of three runs and 3.2 failed in its first run. Somewhat confusingly,
+the one-GPU run of the 1.6 setting at 3500 steps gave 3.2800, worse than its four-GPU runs. I conclude that around 3500 steps
+the run sits right at the edge of the target and that the outcome of a single run is decided by noise.
+
+\subsection{Why the MLP? Measuring the weight norms}\label{sec:whymlp}
+
+To test the explanation in terms of weight norms, I added an option to the training script that records, at every validation
+and with the clock stopped, the Frobenius norm of every Muon matrix and the root mean square of the output of every attention
+and MLP branch and of the residual stream, measured on 16 validation sequences. I then repeated the final configuration at 3700
+steps on four GPUs four times: with decay on all matrices, without decay, with decay on the MLP only and with decay on attention
+only. The final losses of these runs, 3.2711, 3.2877, 3.2723 and 3.2855, are already included in the tables above.
+Figure~\ref{fig:norms} shows the curves and the table below the values at the end of training.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[name=a,width=0.36\linewidth,height=5cm,xlabel={step},ylabel={mean over layers},xmin=0,xmax=3700,ymin=0,
+  grid=major,grid style={gray!20},title={\small $\|W_1\|_F$ of the MLP},xtick={0,1000,2000,3000},
+  legend style={font=\footnotesize,at={(1.72,-0.38)},anchor=north,legend columns=4,/tikz/every even column/.append style={column sep=8pt}}]
+\addplot[cgray,thick] coordinates {(0,32.0012) (125,37.2934) (250,44.2247) (375,54.0703) (500,63.1489) (625,70.8255) (750,77.5949) (875,83.8363) (1000,89.5434) (1125,94.8781) (1250,99.8935) (1375,104.6574) (1500,109.2378) (1625,113.5852) (1750,117.7793) (1875,121.8342) (2000,125.7419) (2125,129.2959) (2250,132.2509) (2375,134.6850) (2500,136.6850) (2625,138.3070) (2750,139.5811) (2875,140.5578) (3000,141.2796) (3125,141.7802) (3250,142.1115) (3375,142.3020) (3500,142.3916) (3625,142.4183) (3700,142.4204)};
+\addlegendentry{no decay}
+\addplot[c4,thick,dashed] coordinates {(0,32.0009) (125,37.2354) (250,44.0126) (375,53.5253) (500,62.5177) (625,70.0044) (750,76.5847) (875,82.5986) (1000,88.0829) (1125,93.1345) (1250,97.8871) (1375,102.4131) (1500,106.7281) (1625,110.7853) (1750,114.6955) (1875,118.4701) (2000,122.0999) (2125,125.3746) (2250,128.0625) (2375,130.2595) (2500,132.0424) (2625,133.4761) (2750,134.5698) (2875,135.3815) (3000,135.9653) (3125,136.3524) (3250,136.5946) (3375,136.7192) (3500,136.7625) (3625,136.7667) (3700,136.7650)};
+\addlegendentry{attention only}
+\addplot[c2,thick,dashed] coordinates {(0,31.9960) (125,35.9059) (250,41.7105) (375,50.3437) (500,58.1430) (625,64.3832) (750,69.5739) (875,74.1216) (1000,78.0330) (1125,81.4685) (1250,84.5258) (1375,87.2902) (1500,89.8052) (1625,92.0563) (1750,94.1261) (1875,96.0115) (2000,97.7367) (2125,99.1477) (2250,100.0273) (2375,100.5032) (2500,100.6740) (2625,100.6080) (2750,100.3442) (2875,99.9380) (3000,99.4410) (3125,98.8915) (3250,98.3471) (3375,97.8452) (3500,97.4472) (3625,97.2058) (3700,97.1619)};
+\addlegendentry{MLP only}
+\addplot[c3,very thick] coordinates {(0,31.9973) (125,35.8996) (250,41.6771) (375,50.1621) (500,57.7654) (625,63.7773) (750,68.7400) (875,73.0274) (1000,76.7076) (1125,79.9005) (1250,82.7126) (1375,85.2325) (1500,87.4989) (1625,89.4649) (1750,91.2641) (1875,92.8933) (2000,94.3483) (2125,95.4881) (2250,96.1091) (2375,96.3328) (2500,96.2763) (2625,95.9952) (2750,95.5364) (2875,94.9533) (3000,94.3094) (3125,93.6322) (3250,92.9901) (3375,92.4158) (3500,91.9680) (3625,91.7020) (3700,91.6539)};
+\addlegendentry{all matrices}
+\end{axis}
+\begin{axis}[name=b,at={(a.east)},anchor=west,xshift=0.9cm,width=0.36\linewidth,height=5cm,xlabel={step},xmin=0,xmax=3700,ymin=0,
+  grid=major,grid style={gray!20},title={\small $\|W_Q\|_F$ of attention},xtick={0,1000,2000,3000}]
+\addplot[cgray,thick] coordinates {(0,15.9981) (125,14.8799) (250,16.8023) (375,21.3057) (500,25.7237) (625,29.5358) (750,32.9199) (875,36.0279) (1000,38.9192) (1125,41.6195) (1250,44.1791) (1375,46.6090) (1500,48.9330) (1625,51.1624) (1750,53.3124) (1875,55.3866) (2000,57.3982) (2125,59.2329) (2250,60.7812) (2375,62.0639) (2500,63.1346) (2625,64.0040) (2750,64.6996) (2875,65.2451) (3000,65.6550) (3125,65.9534) (3250,66.1556) (3375,66.2791) (3500,66.3450) (3625,66.3704) (3700,66.3731)};
+\addplot[c4,thick,dashed] coordinates {(0,15.9996) (125,14.0693) (250,15.5548) (375,19.6357) (500,23.4358) (625,26.4913) (750,29.0253) (875,31.2058) (1000,33.1187) (1125,34.7793) (1250,36.2571) (1375,37.5782) (1500,38.7715) (1625,39.8403) (1750,40.8102) (1875,41.6758) (2000,42.4620) (2125,43.0968) (2250,43.5144) (2375,43.7264) (2500,43.7987) (2625,43.7549) (2750,43.6231) (2875,43.4278) (3000,43.1873) (3125,42.9234) (3250,42.6650) (3375,42.4308) (3500,42.2446) (3625,42.1329) (3700,42.1124)};
+\addplot[c2,thick,dashed] coordinates {(0,16.0032) (125,14.6645) (250,16.5614) (375,21.0471) (500,25.4232) (625,29.2217) (750,32.5921) (875,35.7060) (1000,38.5974) (1125,41.2829) (1250,43.8255) (1375,46.2412) (1500,48.5554) (1625,50.7672) (1750,52.8991) (1875,54.9542) (2000,56.9480) (2125,58.7564) (2250,60.2876) (2375,61.5584) (2500,62.6093) (2625,63.4648) (2750,64.1467) (2875,64.6805) (3000,65.0785) (3125,65.3587) (3250,65.5509) (3375,65.6679) (3500,65.7269) (3625,65.7481) (3700,65.7501)};
+\addplot[c3,very thick] coordinates {(0,15.9982) (125,14.3027) (250,15.7681) (375,19.7691) (500,23.5252) (625,26.5570) (750,29.0693) (875,31.2422) (1000,33.1383) (1125,34.7960) (1250,36.2686) (1375,37.5676) (1500,38.7500) (1625,39.7979) (1750,40.7547) (1875,41.6113) (2000,42.3928) (2125,43.0095) (2250,43.4011) (2375,43.5994) (2500,43.6512) (2625,43.5832) (2750,43.4267) (2875,43.2096) (3000,42.9485) (3125,42.6692) (3250,42.3932) (3375,42.1475) (3500,41.9541) (3625,41.8364) (3700,41.8153)};
+\end{axis}
+\begin{axis}[at={(b.east)},anchor=west,xshift=0.9cm,width=0.36\linewidth,height=5cm,xlabel={step},xmin=0,xmax=3700,ymin=0,
+  grid=major,grid style={gray!20},title={\small RMS of the MLP output},xtick={0,1000,2000,3000}]
+\addplot[cgray,thick] coordinates {(0,0.0000) (125,0.7315) (250,0.9825) (375,1.4722) (500,2.0117) (625,2.6949) (750,3.4589) (875,4.2552) (1000,5.1988) (1125,6.1689) (1250,7.0905) (1375,7.8840) (1500,9.0289) (1625,10.0280) (1750,11.4642) (1875,12.0268) (2000,13.2634) (2125,14.6354) (2250,15.2518) (2375,16.6004) (2500,16.9965) (2625,17.3955) (2750,17.2538) (2875,18.1265) (3000,18.6030) (3125,19.1636) (3250,19.4617) (3375,19.1633) (3500,19.3316) (3625,19.0480) (3700,19.2245)};
+\addplot[c4,thick,dashed] coordinates {(0,0.0000) (125,0.7482) (250,1.0443) (375,1.5181) (500,2.1834) (625,2.8079) (750,3.5034) (875,4.0425) (1000,4.7026) (1125,5.4148) (1250,5.8411) (1375,6.4524) (1500,7.1147) (1625,7.5509) (1750,7.8719) (1875,8.4061) (2000,8.7901) (2125,9.2236) (2250,9.2849) (2375,9.4303) (2500,9.3756) (2625,9.3218) (2750,9.1488) (2875,9.0544) (3000,8.9160) (3125,8.7522) (3250,8.6480) (3375,8.4918) (3500,8.4151) (3625,8.3743) (3700,8.3565)};
+\addplot[c2,thick,dashed] coordinates {(0,0.0000) (125,0.6807) (250,0.9449) (375,1.5119) (500,2.1573) (625,2.7856) (750,3.4540) (875,4.1960) (1000,4.9169) (1125,5.6140) (1250,6.3061) (1375,6.9691) (1500,7.8389) (1625,8.5393) (1750,9.0907) (1875,9.7789) (2000,10.4572) (2125,11.0418) (2250,11.5420) (2375,11.9291) (2500,12.0438) (2625,12.2477) (2750,12.2969) (2875,12.4345) (3000,12.3862) (3125,12.2519) (3250,12.2974) (3375,12.2299) (3500,12.1949) (3625,12.0947) (3700,12.1143)};
+\addplot[c3,very thick] coordinates {(0,0.0000) (125,0.6896) (250,0.9279) (375,1.3728) (500,1.9190) (625,2.3376) (750,2.9565) (875,3.3720) (1000,4.0288) (1125,4.3619) (1250,4.7498) (1375,5.1814) (1500,5.5255) (1625,5.9043) (1750,6.1663) (1875,6.7167) (2000,6.8626) (2125,7.0993) (2250,7.1232) (2375,7.1775) (2500,7.1478) (2625,7.0309) (2750,6.9130) (2875,6.8789) (3000,6.6992) (3125,6.5619) (3250,6.4300) (3375,6.3331) (3500,6.2399) (3625,6.1906) (3700,6.1717)};
+\end{axis}
+\end{tikzpicture}
+\caption{Frobenius norm of the first MLP matrix and of the query matrix, and root mean square of the MLP branch output, each
+averaged over the 12 layers, measured at every validation. Final configuration at 3700 steps on four GPUs; the four runs differ
+only in which Muon matrices receive weight decay 0.8.}
+\label{fig:norms}
+\end{figure}
+
+\begin{center}
+\small
+\begin{tabular}{lccccccc}
+\toprule
+decay on & final loss & $\|W_1\|_F$ & $\|W_2\|_F$ & $\|W_Q\|_F$ & $\|W_V\|_F$ & RMS MLP out & RMS residual \\
+\midrule
+none & 3.2877 & 142 & 151 & 66 & 97 & 19.2 & 58.2 \\
+attention only & 3.2855 & 137 & 145 & 42 & 65 & 8.4 & 21.4 \\
+MLP only & 3.2723 & 97 & 102 & 66 & 89 & 12.1 & 26.4 \\
+all matrices & 3.2711 & 92 & 97 & 42 & 59 & 6.2 & 14.9 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{The equilibrium picture holds.} Without decay every norm grows for the whole run; $\|W_1\|$ of the MLP rises from 32 at
+initialisation to 118 at step 1750 and 142 at the end. With decay the norms level off: $\|W_1\|$ is 91.3 at step 1750 and 91.7 at
+the end, and the attention matrices behave the same way. The norms flatten after roughly 1500 to 2000 steps, in line with the
+time scale $1/(2\eta\lambda)\approx1450$ estimated above. At the end of the constant learning rate phase, one Muon step changes the
+MLP weights by 0.73\% of their norm with decay and by 0.56\% without, so the decay does keep the effective learning rate about
+30\% higher. The level of the plateau is, however, about 3.5 times higher than the equation predicts (92 instead of 25 for
+$W_1$). The equation assumes that successive updates are uncorrelated; the measured value means that consecutive Muon updates
+point in similar directions, which is not surprising with a momentum of 0.95.
+
+\paragraph{It is the MLP weights, not the size of the activations.} Before measuring, I had a second explanation in mind. The
+MLP computes $W_2\,\mathrm{ReLU}(W_1x)^2$, and since the squared ReLU is homogeneous of degree two, norm growth of the MLP could
+inflate its contribution to the residual stream and make the network badly scaled, while the queries and keys are protected by
+QK-norm. The measurements contradict this. Decay on attention only makes the MLP output and the residual stream much smaller
+than without decay (8.4 against 19.2, and 21.4 against 58.2), smaller even than with decay on the MLP only, yet it gives no
+gain in loss. Decay on the MLP only leaves larger activations but gives almost the whole gain. What separates the good runs from
+the bad ones is the norm of the MLP weights themselves, 92 to 97 against 137 to 142, and not the scale of the activations. So the
+data support the effective learning rate explanation and rule out the activation explanation.
+
+Why the effective learning rate of the MLP matters more than that of attention remains open. One simple observation is that the
+MLP holds two thirds of the parameters trained by Muon (57M of 85M), so a 30\% larger relative step on the MLP is a larger change
+to the function as a whole. The scan of the MLP decay strength fits this view: stronger decay raises the effective learning rate
+of the MLP further and helps up to 3.2, and at 4.8 the step becomes too large and the loss gets worse, much as when a learning
+rate is set too high.
+
+\subsection{A related idea that did not help: decay on the output layer}
+
+If decay helps Muon matrices by controlling their norm, one might expect the same for the tied embedding and output layer,
+which is trained by Adam without decay. On one GPU, an Adam decay of 0.05 on this layer looked promising (3.2722 against
+3.2762 and 3.2769), but 0.02 gave 3.2770 and 0.2 gave 3.2858, and on four GPUs three runs at 3600 steps gave a mean of 3.2761
+against 3.2756 without. At 3500 steps only one of three runs passed. The first result was a lucky run. A possible reason is that
+Adam's update is not of fixed size, so the norm of this layer does not grow in the same steady way, and the soft-cap already
+bounds the logits. I see this negative result as indirect support for the explanation above: decay helps where the optimiser
+makes the norm grow steadily.
+
+\section{Ideas that did not work}\label{sec:negative}
+
+Each of the following was tested with the configuration that was best at the time, and each says something about this run.
+
+\paragraph{1-sqrt warm-down shape.} Hägele et al.~\cite{hagele2024} found a $1-\sqrt{t}$ cooldown better than a linear one. On
+one GPU at 4400 steps it gave 3.2788 against 3.2782. During the first half of the warm-down it was ahead by up to 0.026
+(Figure~\ref{fig:dyn}, right), because its learning rate drops faster, but the lead was gone by the end. The final loss seems to
+depend on bringing the learning rate to zero, not on the path; our warm-down is also much longer than in their study.
+
+\paragraph{Weight averaging.} An EMA of the weights with $\beta=0.995$ from step 3000 gave 3.2752 against 3.2757--3.2760, within
+noise; a linear decay to zero already averages out the noise of the last steps.
+
+\paragraph{Fewer or more Newton--Schulz iterations.} Four iterations would save about 1\,ms per step, but gave 3.2818 against
+3.2735 and 3.2782 with five on four GPUs at 3900 steps (3.2869 against 3.2763 on one GPU). Six iterations at 3800 steps gave
+3.2822 against 3.2810. Five iterations are the right number.
+
+\paragraph{Batch size warm-up.} Since the critical batch size grows during training~\cite{mccandlish2018}, I trained the first
+$n$ steps with half the batch. With $n=1000$ the loss at step 1000 was 3.785 instead of 3.632 and both full runs failed (3.2941 at
+3900, 3.2854 at 4000 steps); with $n=300$ the time fell by at most 2\% and one of three runs failed. The full batch is not wasted
+even early on.
+
+\paragraph{Cheaper soft-capping on H100, and an untied embedding.} Applying the cap in bfloat16 saved nothing on one H100
+(1102.5 against 1102.8\,ms), because \texttt{torch.compile} already fuses the cast with the $\tanh$; on the NPU the same change
+turned out to be decisive (Section~\ref{sec:npu}). Untying the input embedding (record \#8) gave 3.2855 against 3.2808 at 4700
+steps on one GPU, so I dropped it. z-loss is discussed with soft-capping above.
+
+\section{Final results}\label{sec:final}
+
+\subsection{The path from baseline to final configuration}
+
+Table~\ref{tab:path} lists every configuration that passed the acceptance rule on four GPUs, in the order in which I found
+them.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+configuration & steps & runs & mean val loss & time (reduction) \\
+\midrule
+baseline, record \#5 & 5100 & 3 & 3.2795 & $1535\pm8$\,s \\
+Stage 1: systems changes only & 5100 & 3/3 & 3.2755 & $1355\pm8$\,s ($-11.8\%$) \\
+\quad + Muon weight decay 0.8 & 4800 & 3/3 & 3.2758 & $1260\pm5$\,s ($-17.9\%$) \\
+Stage 1 + soft-cap 30 & 4900 & 3/3 & 3.2763 & $1314\pm3$\,s ($-14.4\%$) \\
+\quad cap 15 + momentum warm-up & 4600 & 3/3 & 3.2723 & $1248\pm5$\,s ($-18.7\%$) \\
+\quad + output LR $\times1.5$ & 4400 & 3/3 & 3.2758 & $1194\pm14$\,s ($-22.2\%$) \\
+\quad + Muon LR $\times1.2$ & 4300 & 3/3 & 3.2788 & $1171\pm9$\,s ($-23.7\%$) \\
+\quad + U-net skips & 4100 & 3/3 & 3.2709 & $1129\pm9$\,s ($-26.4\%$) \\
+\quad + warm-down 1700 & 3900 & 5/5 & 3.2761 & $1066\pm3$\,s ($-30.6\%$) \\
+\quad + Muon weight decay 0.4 & 3800 & 4/4 & 3.2718 & $1042\pm12$\,s ($-32.1\%$) \\
+\quad + Muon weight decay 0.8 & 3700 & 6/6 & 3.2725 & $\mathbf{1006\pm5}$\,s ($\mathbf{-34.5\%}$) \\
+\quad same & 3600 & 5/5 & 3.2756 & $\mathbf{986\pm11}$\,s ($\mathbf{-35.8\%}$) \\
+\quad MLP decay 1.6, attention 0.8 & 3600 & 3/3 & 3.2732 & $997\pm14$\,s ($-35.0\%$) \\
+simplified: no LR multipliers & 3700 & 3/3 & 3.2770 & $1013\pm7$\,s ($-34.0\%$) \\
+simplified & 3600 & 3/3 & 3.2784 & $985\pm2$\,s ($-35.8\%$) \\
+\midrule
+\multicolumn{5}{l}{\emph{not accepted:} MLP decay 1.6 at 3500 steps, 4/5 runs pass, mean 3.2729, $965\pm4$\,s} \\
+\bottomrule
+\end{tabular}
+\caption{Configurations that passed the acceptance rule on four H100 GPUs. ``Runs'' is the number of runs that reached 3.28
+over the number of runs made. Times are mean $\pm$ standard deviation over all runs.}
+\label{tab:path}
+\end{table}
+
+The final configuration is the Stage 1 implementation plus soft-cap 15, momentum warm-up over 300 steps, U-net skips, a
+warm-down of 1700 steps, output and Muon learning rates multiplied by 1.5 and 1.2, and Muon weight decay 0.8. The time per
+step is 274\,ms, about 3\% above Stage 1 because of the cap and the skips, and the speed-up comes from needing 3600 or 3700
+steps instead of 5100. Measured on a logarithmic scale, about a fifth of the total gain comes from cheaper steps and four
+fifths from fewer steps.
+
+\subsection{How sure am I about the headline number?}
+
+Figure~\ref{fig:runs} shows every individual run of the final configurations. At 3700 steps all six runs end between 3.2701
+and 3.2746, at least 0.005 below the target. At 3600 steps the mean is 3.2756, but two runs end at 3.2788 and 3.2790, only
+about 0.001 below.
+
+The speedrun accepts a new record when a one-sided $t$-test shows that the mean loss is below 3.28 with $p<0.01$. By this
+standard the 3700-step configuration is safe, with $p=0.0001$ over six runs. The 3600-step configuration passes my rule that
+every run reaches the target, but its $p$-value is 0.026, so with five runs it would not yet qualify as a record. I therefore
+consider \textbf{34.5\%} (1006\,s) the result I can defend with high confidence, and \textbf{35.8\%} (986\,s) the fastest
+configuration that passed every run I made. For comparison, the baseline itself has $p=0.33$: its mean of 3.2795 is just
+barely below the target, so the baseline is if anything favoured by this comparison.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.75\linewidth,height=4.6cm,
+  xmin=0.5,xmax=5.5,xtick={1,2,3,4,5},
+  xticklabels={{baseline\\5100},{WD 0.8\\3700},{WD 0.8\\3600},{MLP 1.6\\3600},{MLP 1.6\\3500}},
+  xticklabel style={align=center,font=\footnotesize},
+  ylabel={final val loss},ymin=3.268,ymax=3.284,
+  yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=3},
+  grid=major,grid style={gray!20}]
+\addplot[c1,only marks,mark=*] coordinates {(0.94,3.2797) (1.0,3.2777) (1.06,3.2811)};
+\addplot[c3,only marks,mark=*] coordinates {(1.88,3.2725) (1.94,3.2728) (2.0,3.2738) (2.06,3.2701) (2.12,3.2746) (2.0,3.2711)};
+\addplot[c3,only marks,mark=*] coordinates {(2.88,3.2788) (2.94,3.2723) (3.0,3.2713) (3.06,3.2790) (3.12,3.2764)};
+\addplot[c2,only marks,mark=*] coordinates {(3.94,3.2780) (4.0,3.2706) (4.06,3.2711)};
+\addplot[c4,only marks,mark=*] coordinates {(4.88,3.2697) (4.94,3.2721) (5.0,3.2700) (5.06,3.2705)};
+\addplot[red,only marks,mark=x,mark size=4pt,thick] coordinates {(5.12,3.2822)};
+\addplot[red!70!black,dashed,domain=0.5:5.5] {3.28};
+\end{axis}
+\end{tikzpicture}
+\caption{Final validation loss of every individual four-GPU run for the baseline and four late configurations; the second line
+of each label is the number of steps. The dashed line is the target. The red cross is the single failed run that keeps the
+3500-step configuration from being accepted.}
+\label{fig:runs}
+\end{figure}
+
+\subsection{Leave-one-out ablation}\label{sec:ablation}
+
+To see what each part contributes, I removed one component at a time from the final configuration at 3700 steps on four
+GPUs (Figure~\ref{fig:ablation}). Most entries are single runs, so differences below about 0.003 should not be over-read.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.75\linewidth,height=5cm,xbar,bar width=7pt,
+  xmin=0,xmax=0.021,xlabel={increase of final val loss when removed},
+  symbolic y coords={hlr,both,mlr,mw,wd,cap,unet},ytick=data,
+  yticklabels={output LR $\times1.5$,both LR multipliers,Muon LR $\times1.2$ (3 runs),momentum warm-up,Muon weight decay (3 runs),soft-cap,U-net skips},
+  yticklabel style={font=\footnotesize},
+  xticklabel style={/pgf/number format/fixed,/pgf/number format/precision=3,font=\footnotesize},
+  scaled x ticks=false,
+  nodes near coords,nodes near coords style={font=\scriptsize,/pgf/number format/fixed,/pgf/number format/precision=4},
+  enlarge y limits=0.1,grid=major,grid style={gray!15}]
+\addplot[fill=c2!70,draw=c2] coordinates {(0.0019,hlr) (0.0045,both) (0.0051,mlr) (0.0061,mw) (0.0139,wd) (0.0162,cap) (0.0180,unet)};
+\end{axis}
+\end{tikzpicture}
+\caption{Leave-one-out ablation of the final configuration (Muon weight decay 0.8, 3700 steps, four GPUs). The reference is
+the mean of six runs, 3.2725. Single runs unless stated; ``both LR multipliers'' is the mean of three runs.}
+\label{fig:ablation}
+\end{figure}
+
+Three components carry most of the gain: U-net skips (+0.018 when removed), soft-capping (+0.016) and weight decay (+0.014).
+Near 3700 steps the loss falls by about 0.005 per 100 extra steps, so each of them is worth roughly 250 to 350 steps. Momentum warm-up adds 0.006. It is interesting that the same
+ablation without weight decay, which I had run earlier at 3900 steps, showed +0.014 for the momentum warm-up. With weight decay
+present, the warm-up matters less than half as much. One explanation is that both changes act on the effective step size
+of Muon early in training.
+
+The two learning rate multipliers together are worth only 0.004. Without them, the simplified recipe of U-net, soft-cap,
+momentum warm-up and weight decay still reached the target in all runs at 3700 steps (3.2784, 3.2770, 3.2756; 34.0\%) and at
+3600 steps (3.2773, 3.2794, 3.2786; 35.8\%), though with smaller margins. In other words, the speed-up does not depend on careful
+learning rate tuning; it comes from the architecture changes, the cap and the decay.
+
+\section{Cross-hardware migration to four Ascend 910C NPUs}\label{sec:npu}
+
+Once the course Ascend 910C cluster became available, I ported the complete Stage~1 and Stage~2 pipeline to four physical Ascend
+910C cards to test two questions: which Stage~1 systems choices carry over and which reverse, and whether the Stage~2 recipe
+and the MLP weight-norm mechanism replicate on a different accelerator and compiler stack.
+
+\subsection{Setup, baseline and step breakdown on Ascend 910C}
+
+Each Ascend 910C card has two dies with 64\,GB HBM each, so four cards run eight processes over HCCL (CANN 8.5.0, PyTorch
+2.7.1, \texttt{torch\_npu} 2.7.1.post2). All timed runs used dedicated four-card jobs on the course pool, with the same data as on
+H100. My starting point is \texttt{record\_005\_modern\_arch} from the course port \texttt{modded-nanogpt-npu}~\cite{chen2026npu}:
+record \#5 in eager mode, with standard PyTorch attention, normalisation and cross entropy and sequential Muon. Keeping the
+global batch of 512 on 8 dies needs two accumulation steps of 32 sequences per die. My NPU script reproduces this baseline
+exactly with all switches off (step 0 validation loss 15.9788 for baseline and Stage~1 at the same seed). One step on one die
+takes 939.8\,ms, of which 909.2\,ms are forward and backward and 27.3\,ms Muon. Three full baseline runs on four cards reached
+3.2769, 3.2756 and 3.2771 in $4872\pm3$\,s (957\,ms per step), consistent with twice the published 16-die
+time~\cite{chen2026npu}.
+
+\subsection{Stage 1 on Ascend 910C: what transfers and what reverses}
+
+To separate the systems changes, I ran an 18-case A/B sweep on one four-card node (Figure~\ref{fig:npu_all}, left).
+
+\paragraph{Muon on eight dies.} Splitting Muon by shape as on four H100s breaks on eight dies, because each MLP shape has 12
+matrices and $12 \bmod 8 \neq 0$. Since Newton--Schulz transposes tall matrices anyway, I merged the 12 transposed
+$3072\times768$ matrices with the 12 $768\times3072$ ones into one batch of 24, so both groups divide evenly over 8 dies. On one
+die Newton--Schulz fell from 28.6\,ms (72 sequential calls) to 1.7\,ms for the local share, with the same error against float32.
+End to end, distributed Muon and less frequent logging saved 19.3\,ms per step (957.5 to 938.2\,ms).
+
+\paragraph{Fused operators.} In eager mode on the NPU about 400\,ms per step go to memory-bound operations that
+\texttt{torch.compile} had already fused on H100. Adding the standard CANN fused operators used in
+\texttt{modded-nanogpt-npu}~\cite{chen2026npu} one at a time gave: fused attention $-15.6$\,ms; fused RoPE and RMSNorm
+$-173.3$\,ms; compiled $\mathrm{ReLU}^2$ and a fused QKV projection $-149.7$\,ms; \texttt{npu\_cross\_entropy\_loss} in bfloat16 for
+training $-76.9$\,ms, which also cut peak memory from 39.6 to 22.4\,GiB; and DDP settings $-3.8$\,ms, ending at 518.9\,ms per step
+($-45.8\%$). About 415 of the 439\,ms saved come from these fused operators, which already exist in CANN and which the port
+simply does not use yet, so the number mostly says how far the eager port is from the hardware, not that I found something
+new. My own parts, the distributed Muon and the communication settings, are worth about 23\,ms. The more interesting results
+are the reversals below, which show that a systems recipe tuned on one accelerator should not be copied to another without
+measuring.
+
+\paragraph{Two reversals against H100.} First, \emph{removing gradient accumulation does not pay off on 910C}. A micro batch of
+64 per die ran out of memory on the baseline, because the float32 logits alone need another 12.3\,GiB on top of 51.4\,GiB in
+use. Once \texttt{npu\_cross\_entropy\_loss} had halved the memory it fitted, but it was slower than two micro batches of 32 in
+every test: 536.2 against 522.7\,ms before the DDP tuning, 535.4 against 518.9\,ms with 100\,MB buckets and 600.3 against
+582.4\,ms in Stage~2, with almost twice the memory (42.2 against 22.0\,GiB). With 32{,}768 tokens per micro batch the AI cores
+seem to be busy already, so a larger batch only makes the activations bigger. Second, \emph{the HCCL bucket size hardly
+matters}: 25, 50, 100, 200 and 400\,MB gave 520.0, 520.7, 518.9, 519.4 and 521.6\,ms per step, all within 1.5\,ms, whereas on
+H100 going from 25 to 200\,MB saved 10\,ms. With two accumulation steps and a step of about 500\,ms, the all-reduce is already
+hidden behind the second backward pass.
+
+\subsection{The soft-capping reversal and Stage 2 results on Ascend 910C}
+
+Moving Stage~2 onto 910C uncovered a third reversal, and the most important one. On H100, soft-capping cost only 2.3\% per
+step, and computing it in bfloat16 saved nothing because the compiler already fused the cast with the $\tanh$
+(Section~\ref{sec:negative}). On Ascend 910C, the same float32 soft-cap made each step 204.4\,ms slower, from 518.9 to
+723.3\,ms ($+39.4\%$), because in eager mode every float32 operation over the 50{,}304 logits writes out a new tensor of 6.1\,GiB;
+with a micro batch of 64 it does not even fit in memory. At 723.3\,ms per step, a 3700-step Stage~2 run would take 2676\,s,
+\emph{longer} than the 5100-step Stage~1 run (2636\,s), so the 27.5\% fewer steps would be worth nothing.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[name=a,width=0.49\linewidth,height=5.2cm,ybar,bar width=8.5pt,bar shift=0pt,
+  ymin=0,ymax=1160,ylabel={synced ms/step (8 dies)},
+  symbolic x coords={base,muon,attn,rn,rq,ce,ddp,fp32,bf16},
+  xtick={base,muon,attn,rn,rq,ce,ddp,fp32,bf16},
+  xticklabels={base,+Muon,+FA,+RoPE/N,+ReLU/Q,+CE,+DDP,S2 fp32,S2 bf16},
+  x tick label style={rotate=40,anchor=east,font=\scriptsize},
+  nodes near coords,nodes near coords style={font=\tiny,rotate=90,anchor=west},
+  every node near coord/.append style={/pgf/number format/fixed,/pgf/number format/precision=0},
+  enlarge x limits=0.09,grid=major,grid style={gray!15},title={\small Stage 1 waterfall \& Stage 2 soft-cap}]
+\addplot[fill=c1!70,draw=c1] coordinates {(base,957.5) (muon,938.2) (attn,922.6) (rn,749.3) (rq,599.6) (ce,522.7) (ddp,518.9)};
+\addplot[fill=c2!75,draw=c2] coordinates {(fp32,723.3)};
+\addplot[fill=c3!75,draw=c3] coordinates {(bf16,582.4)};
+\end{axis}
+\begin{axis}[at={(a.east)},anchor=west,xshift=1.45cm,width=0.43\linewidth,height=5.2cm,
+  xlabel={training time (minutes)},ylabel={validation loss},
+  xmin=0,xmax=83,ymin=3.25,ymax=3.75,grid=major,grid style={gray!20},
+  yticklabel style={/pgf/number format/fixed,/pgf/number format/precision=2},
+  title={\small 4$\times$ Ascend 910C loss--time curves},
+  legend style={font=\scriptsize,at={(0.98,0.97)},anchor=north east}]
+\addplot[cgray,thick] coordinates {(5.82,4.0547) (7.82,3.9178) (9.81,3.8317) (11.80,3.7742) (13.80,3.7264) (15.79,3.6864) (17.78,3.6574) (19.78,3.6270) (21.77,3.6061) (23.76,3.5811) (25.75,3.5669) (27.75,3.5476) (29.74,3.5321) (31.73,3.5183) (33.72,3.5088) (35.72,3.4964) (37.71,3.4871) (39.70,3.4770) (41.69,3.4683) (43.69,3.4610) (45.68,3.4545) (47.67,3.4445) (49.66,3.4379) (51.66,3.4288) (53.65,3.4270) (55.64,3.4175) (57.63,3.4143) (59.63,3.4017) (61.62,3.3895) (63.61,3.3770) (65.61,3.3609) (67.60,3.3471) (69.60,3.3353) (71.59,3.3230) (73.58,3.3109) (75.58,3.2990) (77.57,3.2886) (79.56,3.2805) (81.16,3.2769)};
+\addlegendentry{baseline (5100)}
+\addplot[c1,thick] coordinates {(3.15,4.0626) (4.23,3.9262) (5.31,3.8357) (6.38,3.7760) (7.46,3.7282) (8.54,3.6877) (9.62,3.6599) (10.70,3.6297) (11.78,3.6058) (12.85,3.5803) (13.93,3.5671) (15.01,3.5469) (16.09,3.5327) (17.17,3.5175) (18.25,3.5081) (19.32,3.4946) (20.40,3.4854) (21.48,3.4763) (22.56,3.4673) (23.64,3.4594) (24.72,3.4521) (25.79,3.4453) (26.87,3.4363) (27.95,3.4286) (29.03,3.4237) (30.11,3.4162) (31.18,3.4127) (32.26,3.4013) (33.34,3.3889) (34.42,3.3755) (35.50,3.3599) (36.58,3.3460) (37.66,3.3341) (38.73,3.3218) (39.81,3.3099) (40.89,3.2981) (41.97,3.2879) (43.05,3.2797) (43.91,3.2761)};
+\addlegendentry{Stage 1 (5100)}
+\addplot[c3,very thick] coordinates {(3.53,3.9840) (4.74,3.8585) (5.95,3.7788) (7.16,3.7264) (8.37,3.6831) (9.58,3.6443) (10.78,3.6200) (11.99,3.5945) (13.20,3.5751) (14.41,3.5522) (15.62,3.5398) (16.83,3.5225) (18.04,3.5106) (19.25,3.4906) (20.45,3.4707) (21.66,3.4489) (22.87,3.4303) (24.08,3.4111) (25.29,3.3923) (26.50,3.3747) (27.71,3.3584) (28.91,3.3410) (30.12,3.3237) (31.33,3.3072) (32.54,3.2928) (33.75,3.2809) (34.71,3.2757)};
+\addlegendentry{final (3600)}
+\addplot[red!70!black,dashed,domain=0:83] {3.28};
+\end{axis}
+\end{tikzpicture}
+\caption{Four-card (8-die) Ascend 910C results. Left: synced step times across incremental Stage~1 changes (blue) and the
+Stage~2 soft-cap reversal (orange: naive fp32 cap 723\,ms; green: compiled bf16 cap + \texttt{npu\_ce} 582\,ms). Right:
+validation loss against training time for baseline, Stage~1 and the 3600-step final configuration.}
+\label{fig:npu_all}
+\end{figure}
+
+Compiling the bfloat16 soft-cap and feeding it directly into \texttt{npu\_cross\_entropy\_loss} cut the Stage~2 step by
+140.8\,ms (723.3 to 582.4\,ms, gradient error 0.0011 against float32). A chunked Python version of head, cap and cross entropy
+that never stores all logits cut peak memory of the head from 19.5 to 6.7\,GiB but cost 106\,ms of recomputation, so I did not
+keep it.
+
+Table~\ref{tab:npu} summarises the full runs. Every configuration passed every run, with a timing spread of 1 to 3\,s.
+Stage~1 alone cuts time by 45.9\% at the same loss. Muon weight decay added to the unchanged Stage~1 recipe reaches the target in
+4800 steps and 2480\,s ($-49.1\%$). The full recipe reaches 3.2732 in 3700 steps and \textbf{2143\,s} ($-56.0\%$, $p=0.0031$)
+and 3.2755 in 3600 steps and \textbf{2083\,s} ($-57.2\%$, $p=0.0015$), both over five of five runs.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lccccc|c}
+\toprule
+configuration & steps & runs & mean val loss & 4$\times$ 910C time (vs.\ base) & HBM & 4$\times$ H100 \\
+\midrule
+baseline, record \#5 & 5100 & 3/3 & $3.2765\pm0.0008$ & $4872\pm3$\,s (81.2\,min) & 39.6\,GiB & 1535\,s \\
+Stage 1: systems only & 5100 & 3/3 & $3.2770\pm0.0011$ & $2636\pm2$\,s ($-45.9\%$) & 22.0\,GiB & 1355\,s ($-11.8\%$) \\
+\quad + Muon WD 0.8 only & 4800 & 3/3 & $3.2766\pm0.0003$ & $2480\pm1$\,s ($-49.1\%$) & 22.0\,GiB & 1260\,s ($-17.9\%$) \\
+final recipe (WD 0.8) & 3700 & 5/5 & $3.2732\pm0.0029$ & $\mathbf{2143\pm1}$\,s ($\mathbf{-56.0\%}$) & 25.2\,GiB & 1006\,s ($-34.5\%$) \\
+final recipe (WD 0.8) & 3600 & 5/5 & $3.2755\pm0.0016$ & $\mathbf{2083\pm1}$\,s ($\mathbf{-57.2\%}$) & 25.2\,GiB & 986\,s ($-35.8\%$) \\
+\bottomrule
+\end{tabular}
+\caption{Full training runs on four Ascend 910C NPUs (8 dies) compared against four H100 GPUs. On 910C, Stage~2 uses compiled
+bf16 soft-capping into \texttt{npu\_cross\_entropy\_loss}; both 3700- and 3600-step Stage~2 rows passed 5/5 runs ($p=0.0031$
+and $p=0.0015$).}
+\label{tab:npu}
+\end{table}
+
+\subsection{The weight-norm measurements on the NPU, and a larger MLP learning rate instead of decay}
+
+I repeated the four weight-norm runs of Section~\ref{sec:whymlp} at 3700 steps on the NPUs (decay on all matrices, on the MLP
+only, on attention only, and none) and added two runs that raise the Muon learning rate of the MLP matrices alone by 1.4 and
+1.8 times with no decay. All six are single runs:
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccccccc}
+\toprule
+intervention (3700 steps) & val loss & $\|W_1\|_{2\text{k}}$ & rel.\ step$_{2\text{k}}$ & $\|W_1\|_F$ & $\|W_2\|_F$ & $\|W_Q\|_F$ & RMS MLP & RMS res \\
+\midrule
+none ($\eta_{\text{MLP}}\times1.0$, WD 0) & 3.2840 & 126.0 & 0.527\% & 142.7 & 150.8 & 66.4 & 15.5 & 38.3 \\
+attention WD 0.8 only & 3.2863 & 122.9 & 0.540\% & 137.8 & 144.9 & 42.1 & 8.9 & 20.9 \\
+MLP LR $\times1.4$, WD 0 & 3.2803 & 168.7 & 0.551\% & 192.6 & 202.6 & 65.7 & 21.7 & 54.2 \\
+MLP LR $\times1.8$, WD 0 & 3.2873 & 210.9 & 0.566\% & 241.9 & 250.5 & 65.7 & 28.9 & 69.1 \\
+MLP WD 0.8 only & \textbf{3.2721} & 97.3 & \textbf{0.682\%} & 96.7 & 100.8 & 66.0 & 12.8 & 25.1 \\
+all matrices WD 0.8 & \textbf{3.2702} & 93.7 & \textbf{0.708\%} & 91.1 & 96.9 & 41.8 & 6.6 & 13.7 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The final norms of the four decay splits agree with the H100 runs to about 1\% ($\|W_1\|_F$ 142.7, 137.8, 96.7 and 91.1 against
+142, 137, 97 and 92), so the different numerics of the NPU kernels do not change the picture, and again decay on attention alone
+gives smaller activations than decay on the MLP alone and still misses the target.
+
+The two runs with a larger MLP learning rate and no decay ask a simple question: if decay helps because it keeps the relative
+step of the MLP large, can a larger MLP step do the same? Neither run reached the target (3.2803 and 3.2873). Without decay the
+MLP norm grows almost in proportion to the learning rate ($1.34\times$ and $1.67\times$ at step 2000), so the relative step
+before the warm-down only rises from 0.53\% to 0.55\% and 0.57\%, while decay brings it to 0.68--0.71\%. The ordering of the three
+runs without decay is within noise; what I take from them is that a fixed multiplier on the learning rate is largely absorbed
+by the norm.
+
+\section{When does the decay have to act?}\label{sec:timing}
+
+The norm measurements say \emph{what} the decay changes, but not \emph{when} that change matters. The decay is on for the whole
+run, yet the loss with decay is worse than without it until well into the warm-down (Section~\ref{sec:wd}), so it is natural to ask
+whether the decay is only needed late, or whether what happens early is what pays off later. I added two step limits to the
+training script, so that the Muon decay is applied only for $t_{\text{start}}\le t<t_{\text{end}}$, and ran the final recipe at
+3700 steps on the NPUs (warm-down from step 2000) with three windows, three runs each. For comparison, five
+repetitions with decay on the whole run gave 3.2699 to 3.2759 (mean 3.2732, standard deviation 0.0028).
+
+\begin{center}
+\small
+\begin{tabular}{lcccc}
+\toprule
+decay window (3700 steps) & val loss (range) & $\|W_1\|_F$ at 1000 & at 2000 & at 3700 \\
+\midrule
+none (2 runs) & 3.2828 (3.2816--3.2840) & 89.5 & 126.0 & 142.7 \\
+only in the warm-down (2000--3700) & 3.2794 (3.2777--3.2817) & 89.4 & 125.8 & 110.5 \\
+from step 1000 to the end & 3.2767 (3.2712--3.2817) & 89.5 & 99.6 & 94.7 \\
+only before the warm-down (0--2000) & 3.2751 (3.2731--3.2771) & 76.3 & 93.6 & 115.4 \\
+whole run (5 runs) & \textbf{3.2732} (3.2699--3.2759) & 76.7$^{*}$ & 94.3$^{*}$ & 91.7$^{*}$ \\
+\bottomrule
+\end{tabular}
+
+\smallskip
+{\footnotesize Losses are means over three runs unless stated; norms are means and differ by less than 1\% between runs.
+$^{*}$ norm from the single H100 run of Figure~\ref{fig:norms}; the NPU run of Section~\ref{sec:npu} gives 93.7 at step 2000.}
+\end{center}
+
+Without decay the loss is 0.0096 worse than with decay on the whole run, and the windows recover different parts of this gap.
+Decay that starts only with the warm-down recovers about a third of it (3.2794). The reason is in the formula of
+Section~\ref{sec:wd}: the decay shrinks the weights by a factor $(1-\eta\lambda)$ per step, and in the warm-down $\eta$ falls
+linearly to zero, so the decay becomes weaker exactly when it is switched on. Over the whole warm-down it only brings $\|W_1\|$
+from 126 down to 110. Decay that is switched off at the start of the warm-down recovers about 80\% of the gap (3.2751), even
+though without decay the norm grows again from 94 to 115 during the warm-down. Starting the decay at step 1000 lies in between
+(3.2767): it ends with the smallest norm of all (95), but at step 2000 its norm is still 100 instead of 94, because 1000 steps
+are less than the relaxation time of about 1450 steps. Its runs spread widely (3.2712 to 3.2817), and my first single run of this
+window, the best of the three, had made me believe that early decay was not needed.
+
+My reading is that the decay pays off when it acts while the learning rate is high. During the constant phase the decay is at
+full strength and holds the MLP norm low, so the relative steps stay large over the 2000 steps that make up most of training;
+the loss does not show this until the warm-down, where the run with the larger steps can settle further. The final norm is
+not what matters: the window that starts at step 1000 ends with a smaller norm than the window that stops at step 2000, and
+is still worse. Neighbouring windows differ by only 0.002 to 0.003, about the run-to-run spread, but decay before the
+warm-down beats decay only in the warm-down in every pairing of runs.
+
+\subsection{Does the decay change the shape of the weights, or only their size?}
+
+A second explanation for the decay is a regularising one: shrinking the weights might keep a few singular values from growing
+and so keep the matrices well conditioned. To check this I logged, at every validation, the largest singular value
+$\sigma_{\max}$, the stable rank $\|W\|_F^2/\sigma_{\max}^2$ and the ratio of $\sigma_{\max}$ to the singular value at the 10th
+percentile for both MLP matrices of every layer, and the gradient norm of each matrix. I repeated the run with decay on all
+matrices (3.2670) and without decay (3.2816) with this logging; the losses are close to the earlier single runs (3.2702 and
+3.2840). Values are means over the 12 layers for the first MLP matrix:
+
+\begin{center}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{step 1000} & \multicolumn{2}{c}{step 2000} & \multicolumn{2}{c}{step 3700} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+& decay & none & decay & none & decay & none \\
+\midrule
+$\|W_1\|_F$ & 76.5 & 89.3 & 93.9 & 125.6 & 91.2 & 142.4 \\
+$\sigma_{\max}$ & 6.31 & 7.27 & 8.41 & 11.18 & 8.50 & 13.28 \\
+stable rank & 148.6 & 152.8 & 128.0 & 129.8 & 119.3 & 119.1 \\
+$\sigma_{\max}/\sigma_{10\%}$ & 3.83 & 3.78 & 4.20 & 4.18 & 4.42 & 4.42 \\
+$\|\nabla W_1\|_F$ ($\times10^{-2}$) & 3.05 & 2.99 & 2.86 & 2.25 & 1.88 & 1.51 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The answer is clear: the decay changes the size of the matrices and not their shape. $\sigma_{\max}$ follows the Frobenius
+norm, but the stable rank and the spread of the spectrum are the same with and without decay at every point of the run (119.3
+against 119.1 and 4.42 against 4.42 at the end); for the second MLP matrix the two runs differ by less than 3\%. So the decay does not act as a
+regulariser on the singular values. The gradient norms show the other side of the same coin. Because the hidden layer is
+followed by a normalisation, the gradient of $W_1$ scales like $1/\|W_1\|$, and indeed the product of weight norm and gradient
+norm is almost the same in both runs (2.7 against 2.8 at step 2000). Muon throws the gradient size away, so the smaller weight
+simply means that the fixed-size update is a larger rotation of $W_1$. Both measurements point to the effective learning rate
+and to nothing else that I could measure.
+
+\subsection{A two-layer model to check the mechanics}
+
+To check the mechanism cheaply, with three seeds per setting on a CPU, I built a small model. It is a two-layer network $\hat y=W_2\,\mathrm{rmsnorm}(\mathrm{ReLU}(W_1x)^2)$ with
+$W_1\in\mathbb{R}^{256\times64}$ trained by the same Muon update (momentum 0.95, five Newton--Schulz steps) and $W_2$ by Adam,
+on a regression task with a random teacher of the same shape. The normalisation after the hidden layer makes the loss
+invariant to the scale of $W_1$, as in the transformer. I used $\eta=0.002$, $\lambda=0.2$, 6000 steps with a linear warm-down
+over the last 2400, so the relaxation time $1/(2\eta\lambda)=1250$ steps has about the same ratio to the run as on the
+GPT-2.
+
+\begin{center}
+\small
+\begin{tabular}{lcccc}
+\toprule
+toy setting (3 seeds) & $\|W_1\|_F$ at warm-down & rel.\ step & $\cos(u_t,u_{t-1})$ & final MSE ($\times10^{-3}$) \\
+\midrule
+no decay, $\eta\times1.0$ & 74.0 & 0.30\% & 0.68 & 1.01 \\
+no decay, $\eta\times1.4$ & 102.5 & 0.30\% & 0.68 & 1.51 \\
+no decay, $\eta\times1.8$ & 131.4 & 0.30\% & 0.68 & 1.08 \\
+decay $\lambda=0.2$ & 40.9 & 0.54\% & 0.66 & 1.09 \\
+decay, momentum 0 & 9.1 & 2.48\% & $-0.28$ & 1.27 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Two parts of the picture are confirmed cleanly. Without decay, raising the learning rate by 1.4 and 1.8 times raises the norm by
+1.39 and 1.78 times, and the relative step stays at exactly 0.30\%; this is the same absorption that the two NPU runs with a
+larger MLP learning rate showed, now without noise. With decay the relative step is 1.8 times larger. The toy also explains
+the gap between the predicted and the measured plateau. The equation predicts $\sqrt{\eta mn/(2\lambda)}=9.05$ for
+uncorrelated updates. With momentum switched off, consecutive updates are slightly anti-correlated and the plateau is 9.14,
+within 1\% of the prediction. With momentum 0.95, consecutive updates have a cosine of about 0.66, they add up more
+coherently, and the plateau is 4.5 times higher, close to the factor of about 3.5 seen on the GPT-2. So the formula is right
+about how the norm is controlled, and momentum sets the constant in front of it.
+
+What the toy does \emph{not} show is a gain in loss: all settings end near $10^{-3}$, within the noise between seeds, and the two
+decay windows I tried there (only before or only in the warm-down) are equally good. The task is too easy for the effective
+learning rate to matter in the end. I report it as a check on the mechanics only, not as evidence that the decay helps.
+
+\subsection{The momentum of Muon: a less obvious knob}
+
+The toy model says that the momentum $\beta$ of Muon sets the height of the norm plateau, so I also changed $\beta$ from its
+default 0.95 to 0.90 and 0.98 (with decay 0.8 on all matrices; the warm-up still starts at 0.85). Single runs at 3700 steps:
+
+\begin{center}
+\small
+\begin{tabular}{lccccc}
+\toprule
+Muon $\beta$ & val loss & $\|W_1\|_F$ at 2000 & at 3700 & rel.\ step at 2000 (vs.\ 0.95) & stable rank at 3700 \\
+\midrule
+0.90 & 3.2831 & 65.8 & 62.5 & $1.43\times$ & 133.4 \\
+0.95 & 3.2670 & 93.9 & 91.2 & $1$ & 119.3 \\
+0.98 & 3.2736 & 151.1 & 149.0 & $0.62\times$ & 112.9 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The norm moves as the toy model predicts: the plateau is 2.3 times higher at $\beta=0.98$ than at $\beta=0.90$, because more
+momentum makes consecutive updates more similar. But the loss does not follow the relative step. $\beta=0.90$ has the largest
+relative step and is clearly the worst run, the only one of the three that misses the target, and its loss is behind from the
+start (3.6637 against 3.6410 at step 1000). $\beta=0.98$ has the smallest relative step and still reaches 3.2736, the mean of
+the five runs at 0.95. So the effective learning rate is not the whole story: momentum also averages the noise of the gradient,
+and with less averaging each update points in a worse direction, which a larger step does not make up for. I read this as a
+limit of my explanation. Weight decay helps by keeping the relative step of the MLP from shrinking, but only at a given
+$\beta$; across values of $\beta$, the quality of the update direction matters at least as much as its size. Unlike the decay,
+$\beta$ also changes the stable rank (133 against 113).
+
+
+\section{Discussion}
+
+\paragraph{Noise is the main difficulty.} The standard deviation of the final loss between runs, about 0.0025 on four GPUs,
+is of the same size as the effect of many of the changes I tested. I was misled by single runs several times: a Muon
+learning rate of 1.5 times first looked like a 15\% gain, removing the Muon learning rate multiplier first looked harmless but
+failed in two of three repetitions, output-layer decay first looked like a gain of 0.004, and a single run suggested that early decay was not needed.
+
+\paragraph{The decision that shaped the project.} After the weight decay scan, the obvious next step was to keep pushing the
+step count down: 3500 steps with a stronger MLP decay came close (four of five runs passed, mean 3.2729), and one more
+trick might have made it pass. I decided instead to stop the search there and spend the remaining compute on the question of
+\emph{why} the decay helps. I had two reasons. First, at 3500 steps every config sat within one or two noise standard
+deviations of the target, so each further attempt would have needed five or more runs just to be sure, and the best
+case was a further gain of about 2\% (965 against 986\,s). Second, the decay result looked strange to me in a way that seemed worth understanding: it
+hurt the loss for most of the run, it helped only on the MLP, and it worked on top of an optimiser whose update size does not
+depend on the gradient at all. A smaller headline number with an explanation that I can test seemed more useful to a reader
+than a slightly larger number without one. Most of Sections~\ref{sec:split}, \ref{sec:whymlp} and~\ref{sec:timing} come from this
+decision. A second, smaller decision was the acceptance rule: I count a configuration only if every one of at least three runs
+reaches 3.28. It made several early ``wins'' disappear and cost a lot of runs, but it is why I trust the numbers in
+Table~\ref{tab:path}.
+
+\paragraph{What is borrowed and what is mine.} Soft-capping, momentum warm-up, U-net skips and untied embeddings come from
+later records, weight decay on Muon was used in later records and in Moonlight, and the Ascend port together with the standard
+CANN fused operators (\texttt{npu\_fusion\_attention}, \texttt{npu\_rotary\_mul}, \texttt{npu\_rms\_norm},
+\texttt{npu\_cross\_entropy\_loss}) come from \texttt{modded-nanogpt-npu}~\cite{chen2026npu}. My own work is the batched and
+distributed Muon (including the 48+24 grouping for eight NPU dies), the profiling and the systems measurements on both
+platforms including the three reversals and the bfloat16 soft-cap, the decision to add weight decay to record \#5 and its
+scans, the split between attention and MLP decay, the norm, spectrum and gradient measurements, the timing experiments and the
+toy model, the comparison of soft-capping with z-loss, the ablations and the negative results.
+
+\paragraph{Limitations.} All results are for one model size (124M) and one data set (FineWeb). The weight-norm, learning-rate,
+spectrum and momentum runs are single runs per setting (the decay windows have three runs each), and several of the differences between them are only about two
+noise standard deviations, so they show which explanation the data favour rather than prove it. I still cannot say from first
+principles why the effective learning rate of the MLP matters more than that of attention, and the momentum scan shows that
+the relative step alone does not predict the loss. The toy model reproduces the norm
+mechanics but not the gain in loss. Finally, the 3600-step configuration on H100 has only $p=0.026$ over five runs.
+
+\paragraph{What I would do next.} First, try a learning rate schedule for
+the MLP that grows over time so that the relative step without decay follows the curve with decay; if that matches the gain,
+the effective learning rate is the whole story, and if not, the decay also does something else to the weights. Second, use the
+timing result: a stronger decay during the constant phase and none in the warm-down might allow fewer steps. Third,
+write a fused soft-cap and cross-entropy kernel that never stores the full logits.
+
+\section{Conclusion}
+
+Starting from record \#5 of the modded NanoGPT speedrun, I reduced the time to validation loss 3.28 from 1535\,s to 1006\,s on
+four H100 GPUs (34.5\%, six of six runs, $p=0.0001$) and to 986\,s (35.8\%, five of five runs) with a thinner margin, and from
+4872\,s to 2143\,s at 3700 steps (56.0\%, five of five runs, $p=0.0031$) and 2083\,s at 3600 steps (57.2\%, five of five runs,
+$p=0.0015$) on four Ascend 910C NPUs (8 dies). Stage~1 alone cuts time with identical mathematics by 11.8\% on H100 and 45.9\% on
+Ascend 910C, and three systems choices reverse between the two, most importantly the bfloat16 soft-cap, which saves nothing on
+H100 but 141\,ms per step on 910C. Cutting steps from 5100 to 3600--3700 is driven by U-net skips, soft-capping and Muon weight
+decay. Weight decay alone raises the plain Stage~1 gain from 11.8\% to
+17.9\% on H100 and from 45.9\% to 49.1\% on Ascend 910C. Its benefit comes almost entirely from the MLP matrices: measured weight
+norms on both platforms point to the effective learning rate of the MLP and not to the size of the activations: the decay
+holds the MLP norm at a plateau and keeps each update a larger fraction of the weight. A larger MLP learning rate without decay
+is largely absorbed by the norm, and switching the decay on in phases shows that it has to act while the learning rate is high. The decay rescales the MLP matrices but leaves the shape
+of their singular value spectrum unchanged. A two-layer toy model reproduces the norm mechanics and shows that the momentum of
+Muon is why the plateau is several times higher than the simple formula predicts. Changing that momentum also marks where the
+explanation stops: with $\beta=0.90$ the relative step is larger and the loss is worse, so the direction of the update matters
+as well as its size.
+
+\bibliographystyle{unsrtnat}
+\setlength{\bibsep}{2.5pt plus 0.5pt}
+{\small
+\begin{thebibliography}{99}
+\bibitem[Jordan et~al.(2024)]{moddednanogpt}
+K.~Jordan et~al.
+\newblock modded-nanogpt: speedrunning the NanoGPT baseline.
+\newblock \url{https://github.com/KellerJordan/modded-nanogpt}, 2024.
+
+\bibitem[Jordan(2024)]{jordan2024muon}
+K.~Jordan, Y.~Jin, V.~Boza, J.~You, F.~Cesista, L.~Newhouse, and J.~Bernstein.
+\newblock Muon: an optimizer for hidden layers in neural networks.
+\newblock \url{https://kellerjordan.github.io/posts/muon/}, 2024.
+
+\bibitem[Gemma Team(2024)]{gemma2}
+Gemma Team.
+\newblock Gemma 2: improving open language models at a practical size.
+\newblock arXiv:2408.00118, 2024.
+
+\bibitem[Chowdhery et~al.(2022)]{palm}
+A.~Chowdhery et~al.
+\newblock PaLM: scaling language modeling with pathways.
+\newblock arXiv:2204.02311, 2022.
+
+\bibitem[Ronneberger et~al.(2015)]{unet}
+O.~Ronneberger, P.~Fischer, and T.~Brox.
+\newblock U-Net: convolutional networks for biomedical image segmentation.
+\newblock In \emph{MICCAI}, 2015.
+
+\bibitem[Loshchilov and Hutter(2019)]{loshchilov2019}
+I.~Loshchilov and F.~Hutter.
+\newblock Decoupled weight decay regularization.
+\newblock In \emph{ICLR}, 2019.
+
+\bibitem[van Laarhoven(2017)]{vanlaarhoven2017}
+T.~van Laarhoven.
+\newblock L2 regularization versus batch and weight normalization.
+\newblock arXiv:1706.05350, 2017.
+
+\bibitem[Kosson et~al.(2024)]{kosson2024}
+A.~Kosson, B.~Messmer, and M.~Jaggi.
+\newblock Rotational equilibrium: how weight decay balances learning across neural networks.
+\newblock In \emph{ICML}, 2024.
+
+\bibitem[Liu et~al.(2025)]{liu2025muon}
+J.~Liu et~al.
+\newblock Muon is scalable for LLM training.
+\newblock arXiv:2502.16982, 2025.
+
+\bibitem[Chen et~al.(2025)]{chen2025cautious}
+L.~Chen et~al.
+\newblock Cautious weight decay.
+\newblock arXiv:2510.12402, 2025.
+
+\bibitem[H{\"a}gele et~al.(2024)]{hagele2024}
+A.~H{\"a}gele, E.~Bakouch, A.~Kosson, L.~B.~Allal, L.~von Werra, and M.~Jaggi.
+\newblock Scaling laws and compute-optimal training beyond fixed training durations.
+\newblock In \emph{NeurIPS}, 2024.
+
+\bibitem[McCandlish et~al.(2018)]{mccandlish2018}
+S.~McCandlish, J.~Kaplan, D.~Amodei, and the OpenAI Dota Team.
+\newblock An empirical model of large-batch training.
+\newblock arXiv:1812.06162, 2018.
+
+\bibitem[Chen et~al.(2026)]{chen2026npu}
+Y.~Chen et~al.
+\newblock NPUArena / \texttt{modded-nanogpt-npu}: Ascend 910C NPU port of the NanoGPT speedrun.
+\newblock arXiv:2610.29171, \url{https://gitcode.com/SLAI/modded-nanogpt-npu}, 2026.
+\end{thebibliography}
+}
+
+\appendix
+\section{Implementation notes and compute}
+
+Code, scripts, notes and logs: \url{https://github.com/wathing-wind/nanogpt-speedrun-muon-wd}. The H100 runs use
+\texttt{src/train\_\allowbreak gpt2\_\allowbreak exp.py}, the Ascend runs \texttt{src/train\_\allowbreak gpt2\_\allowbreak npu.py};
+every change is an environment variable (see \texttt{experiments/EXPERIMENT\_INDEX.md}). In total I made 217 training runs
+on H100s (160 on four GPUs) and 37 full four-card runs on Ascend 910C (19 of them mechanism runs).
+
+\end{document}

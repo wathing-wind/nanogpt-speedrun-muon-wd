@@ -1,0 +1,196 @@
+====================================================================================================
+Running pytorch 2.7.1+cpu torch_npu 2.7.1.post2 world_size=8
++------------------------------------------------------------------------------------------------+
+| npu-smi 25.5.2                   Version: 25.5.2                                               |
++---------------------------+---------------+----------------------------------------------------+
+| NPU   Name                | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|
+| Chip  Phy-ID              | Bus-Id        | AICore(%)   Memory-Usage(MB)  HBM-Usage(MB)        |
++===========================+===============+====================================================+
+| 0     Ascend910           | OK            | 207.9       47                0    / 0             |
+| 0     0                   | 0000:9D:00.0  | 0           0    / 0          5072 / 65536         |
++------------------------------------------------------------------------------------------------+
+| 0     Ascend910           | OK            | -           48                0    / 0             |
+| 1     1                   | 0000:9F:00.0  | 0           0    / 0          4393 / 65536         |
++===========================+===============+====================================================+
+| 1     Ascend910           | OK            | 208.1       47                0    / 0             |
+| 0     2                   | 0000:99:00.0  | 0           0    / 0          4641 / 65536         |
++------------------------------------------------------------------------------------------------+
+| 1     Ascend910           | OK            | -           48                0    / 0             |
+| 1     3                   | 0000:9B:00.0  | 0           0    / 0          4400 / 65536         |
++===========================+===============+====================================================+
+| 2     Ascend910           | OK            | 200.9       48                0    / 0             |
+| 0     4                   | 0000:95:00.0  | 0           0    / 0          5257 / 65536         |
++------------------------------------------------------------------------------------------------+
+| 2     Ascend910           | OK            | -           50                0    / 0             |
+| 1     5                   | 0000:97:00.0  | 0           0    / 0          5005 / 65536         |
++===========================+===============+====================================================+
+| 3     Ascend910           | OK            | 224.4       50                0    / 0             |
+| 0     6                   | 0000:91:00.0  | 0           0    / 0          5262 / 65536         |
++------------------------------------------------------------------------------------------------+
+| 3     Ascend910           | OK            | -           49                0    / 0             |
+| 1     7                   | 0000:93:00.0  | 0           0    / 0          5000 / 65536         |
++===========================+===============+====================================================+
+| 4     Ascend910           | OK            | 173.8       47                0    / 0             |
+| 0     8                   | 0000:8D:00.0  | 0           0    / 0          3153 / 65536         |
++------------------------------------------------------------------------------------------------+
+| 4     Ascend910           | OK            | -           47                0    / 0             |
+| 1     9                   | 0000:8F:00.0  | 0           0    / 0          2889 / 65536         |
++===========================+===============+====================================================+
+| 5     Ascend910           | OK            | 166.7       45                0    / 0             |
+| 0     10                  | 0000:89:00.0  | 0           0    / 0          3154 / 65536         |
++------------------------------------------------------------------------------------------------+
+| 5     Ascend910           | OK            | -           47                0    / 0             |
+| 1     11                  | 0000:8B:00.0  | 0           0    / 0          2888 / 65536         |
++===========================+===============+====================================================+
+| 6     Ascend910           | OK            | 162.2       49                0    / 0             |
+| 0     12                  | 0000:85:00.0  | 0           0    / 0          3154 / 65536         |
++------------------------------------------------------------------------------------------------+
+| 6     Ascend910           | OK            | -           48                0    / 0             |
+| 1     13                  | 0000:87:00.0  | 0           0    / 0          2888 / 65536         |
++===========================+===============+====================================================+
+| 7     Ascend910           | OK            | 173.3       48                0    / 0             |
+| 0     14                  | 0000:81:00.0  | 0           0    / 0          3166 / 65536         |
++------------------------------------------------------------------------------------------------+
+| 7     Ascend910           | OK            | -           48                0    / 0             |
+| 1     15                  | 0000:83:00.0  | 0           0    / 0          2876 / 65536         |
++===========================+===============+====================================================+
++---------------------------+---------------+----------------------------------------------------+
+| NPU     Chip              | Process id    | Process name             | Process memory(MB)      |
++===========================+===============+====================================================+
+| 0       0                 | 2610050       | python                   | 1563                    |
+| 0       0                 | 2610051       | python                   | 116                     |
+| 0       0                 | 2610052       | python                   | 116                     |
+| 0       0                 | 2610053       | python                   | 116                     |
+| 0       0                 | 2610054       | python                   | 116                     |
+| 0       0                 | 2610055       | python                   | 116                     |
+| 0       0                 | 2610056       | python                   | 116                     |
+| 0       0                 | 2610057       | python                   | 116                     |
+| 0       1                 | 2610051       | python                   | 1563                    |
++===========================+===============+====================================================+
+| 1       0                 | 2610052       | python                   | 1563                    |
+| 1       1                 | 2610053       | python                   | 1583                    |
++===========================+===============+====================================================+
+| 2       0                 | 2610054       | python                   | 2183                    |
+| 2       1                 | 2610055       | python                   | 2183                    |
++===========================+===============+====================================================+
+| 3       0                 | 2610056       | python                   | 2183                    |
+| 3       1                 | 2610057       | python                   | 2183                    |
++===========================+===============+====================================================+
+| No running processes found in NPU 4                                                            |
++===========================+===============+====================================================+
+| No running processes found in NPU 5                                                            |
++===========================+===============+====================================================+
+| No running processes found in NPU 6                                                            |
++===========================+===============+====================================================+
+| No running processes found in NPU 7                                                            |
++===========================+===============+====================================================+
+
+====================================================================================================
+step:0/3700 val_loss:12.1918 train_time:49ms step_avg:nanms
+step:50/3700 train_loss:5.6250 train_time:23230ms step_avg:580.74ms
+step:100/3700 train_loss:5.0000 train_time:52270ms step_avg:580.78ms
+step:125/3700 val_loss:4.7930 train_time:66966ms step_avg:582.31ms
+step:150/3700 train_loss:4.7188 train_time:81310ms step_avg:580.79ms
+step:200/3700 train_loss:4.3750 train_time:110402ms step_avg:581.07ms
+step:250/3700 train_loss:4.4062 train_time:139435ms step_avg:580.98ms
+step:250/3700 val_loss:4.1796 train_time:139608ms step_avg:581.70ms
+step:300/3700 train_loss:4.2812 train_time:168465ms step_avg:580.91ms
+step:350/3700 train_loss:4.0000 train_time:197499ms step_avg:580.88ms
+step:375/3700 val_loss:3.9786 train_time:212183ms step_avg:581.32ms
+step:400/3700 train_loss:3.9531 train_time:226553ms step_avg:580.90ms
+step:450/3700 train_loss:3.9062 train_time:255588ms step_avg:580.88ms
+step:500/3700 train_loss:3.9531 train_time:284626ms step_avg:580.87ms
+step:500/3700 val_loss:3.8534 train_time:284799ms step_avg:581.22ms
+step:550/3700 train_loss:3.8125 train_time:313660ms step_avg:580.85ms
+step:600/3700 train_loss:3.9062 train_time:342747ms step_avg:580.93ms
+step:625/3700 val_loss:3.7720 train_time:357435ms step_avg:581.20ms
+step:650/3700 train_loss:3.8281 train_time:371772ms step_avg:580.89ms
+step:700/3700 train_loss:3.7500 train_time:400799ms step_avg:580.87ms
+step:750/3700 train_loss:3.7031 train_time:429831ms step_avg:580.85ms
+step:750/3700 val_loss:3.7155 train_time:430005ms step_avg:581.09ms
+step:800/3700 train_loss:3.8750 train_time:458857ms step_avg:580.83ms
+step:850/3700 train_loss:3.7188 train_time:487888ms step_avg:580.82ms
+step:875/3700 val_loss:3.6719 train_time:502572ms step_avg:581.01ms
+step:900/3700 train_loss:3.8125 train_time:516920ms step_avg:580.81ms
+step:950/3700 train_loss:3.6875 train_time:545950ms step_avg:580.80ms
+step:1000/3700 train_loss:3.6406 train_time:575022ms step_avg:580.83ms
+step:1000/3700 val_loss:3.6333 train_time:575191ms step_avg:581.00ms
+[ckpt] saved at step 1000 train_time:575191ms
+step:1050/3700 train_loss:3.5156 train_time:604050ms step_avg:580.82ms
+step:1100/3700 train_loss:3.7188 train_time:633075ms step_avg:580.80ms
+step:1125/3700 val_loss:3.6048 train_time:647765ms step_avg:580.95ms
+step:1150/3700 train_loss:3.7500 train_time:662193ms step_avg:580.87ms
+step:1200/3700 train_loss:3.4531 train_time:691219ms step_avg:580.86ms
+step:1250/3700 train_loss:3.6406 train_time:720246ms step_avg:580.84ms
+step:1250/3700 val_loss:3.5783 train_time:720420ms step_avg:580.98ms
+step:1300/3700 train_loss:3.4062 train_time:749272ms step_avg:580.83ms
+step:1350/3700 train_loss:3.5156 train_time:778361ms step_avg:580.87ms
+step:1375/3700 val_loss:3.5561 train_time:793046ms step_avg:580.99ms
+step:1400/3700 train_loss:3.4844 train_time:807384ms step_avg:580.85ms
+step:1450/3700 train_loss:3.5156 train_time:836414ms step_avg:580.84ms
+step:1500/3700 train_loss:3.4219 train_time:865441ms step_avg:580.83ms
+step:1500/3700 val_loss:3.5323 train_time:865615ms step_avg:580.95ms
+step:1550/3700 train_loss:3.4219 train_time:894503ms step_avg:580.85ms
+step:1600/3700 train_loss:3.4531 train_time:923526ms step_avg:580.83ms
+step:1625/3700 val_loss:3.5190 train_time:938219ms step_avg:580.94ms
+step:1650/3700 train_loss:3.1719 train_time:952560ms step_avg:580.83ms
+step:1700/3700 train_loss:3.5312 train_time:981588ms step_avg:580.82ms
+step:1750/3700 train_loss:3.5469 train_time:1010680ms step_avg:580.85ms
+step:1750/3700 val_loss:3.5002 train_time:1010853ms step_avg:580.95ms
+step:1800/3700 train_loss:3.7344 train_time:1039709ms step_avg:580.84ms
+step:1850/3700 train_loss:3.4531 train_time:1068734ms step_avg:580.83ms
+step:1875/3700 val_loss:3.4877 train_time:1083420ms step_avg:580.92ms
+step:1900/3700 train_loss:3.5938 train_time:1097762ms step_avg:580.83ms
+step:1950/3700 train_loss:3.5312 train_time:1126928ms step_avg:580.89ms
+step:2000/3700 train_loss:3.5000 train_time:1155970ms step_avg:580.89ms
+step:2000/3700 val_loss:3.4741 train_time:1156137ms step_avg:580.97ms
+[ckpt] saved at step 2000 train_time:1156137ms
+step:2050/3700 train_loss:3.2500 train_time:1185006ms step_avg:580.89ms
+step:2100/3700 train_loss:3.3906 train_time:1214108ms step_avg:580.91ms
+step:2125/3700 val_loss:3.4578 train_time:1228802ms step_avg:580.99ms
+step:2150/3700 train_loss:3.5938 train_time:1243155ms step_avg:580.91ms
+step:2200/3700 train_loss:3.6719 train_time:1272207ms step_avg:580.92ms
+step:2250/3700 train_loss:3.3281 train_time:1301255ms step_avg:580.92ms
+step:2250/3700 val_loss:3.4397 train_time:1301428ms step_avg:580.99ms
+step:2300/3700 train_loss:3.4844 train_time:1330298ms step_avg:580.92ms
+step:2350/3700 train_loss:3.3906 train_time:1359343ms step_avg:580.92ms
+step:2375/3700 val_loss:3.4244 train_time:1374038ms step_avg:580.99ms
+step:2400/3700 train_loss:3.5312 train_time:1388387ms step_avg:580.92ms
+step:2450/3700 train_loss:3.3906 train_time:1417426ms step_avg:580.91ms
+step:2500/3700 train_loss:3.4688 train_time:1446577ms step_avg:580.95ms
+step:2500/3700 val_loss:3.4084 train_time:1446751ms step_avg:581.02ms
+step:2550/3700 train_loss:3.4375 train_time:1475619ms step_avg:580.95ms
+step:2600/3700 train_loss:3.5938 train_time:1504661ms step_avg:580.95ms
+step:2625/3700 val_loss:3.3919 train_time:1519357ms step_avg:581.02ms
+step:2650/3700 train_loss:3.4062 train_time:1533706ms step_avg:580.95ms
+step:2700/3700 train_loss:3.8594 train_time:1562871ms step_avg:580.99ms
+step:2750/3700 train_loss:3.2969 train_time:1591911ms step_avg:580.99ms
+step:2750/3700 val_loss:3.3761 train_time:1592085ms step_avg:581.05ms
+step:2800/3700 train_loss:3.4531 train_time:1620959ms step_avg:580.99ms
+step:2850/3700 train_loss:3.4688 train_time:1650002ms step_avg:580.99ms
+step:2875/3700 val_loss:3.3620 train_time:1664696ms step_avg:581.05ms
+step:2900/3700 train_loss:3.1875 train_time:1679043ms step_avg:580.98ms
+step:2950/3700 train_loss:3.2344 train_time:1708088ms step_avg:580.98ms
+step:3000/3700 train_loss:3.2656 train_time:1737135ms step_avg:580.98ms
+step:3000/3700 val_loss:3.3462 train_time:1737309ms step_avg:581.04ms
+[ckpt] saved at step 3000 train_time:1737309ms
+step:3050/3700 train_loss:3.3438 train_time:1766213ms step_avg:580.99ms
+step:3100/3700 train_loss:3.2812 train_time:1795256ms step_avg:580.99ms
+step:3125/3700 val_loss:3.3309 train_time:1809952ms step_avg:581.04ms
+step:3150/3700 train_loss:3.4531 train_time:1824303ms step_avg:580.99ms
+step:3200/3700 train_loss:3.2344 train_time:1853346ms step_avg:580.99ms
+step:3250/3700 train_loss:3.1562 train_time:1882431ms step_avg:581.00ms
+step:3250/3700 val_loss:3.3156 train_time:1882604ms step_avg:581.05ms
+step:3300/3700 train_loss:3.4219 train_time:1911472ms step_avg:580.99ms
+step:3350/3700 train_loss:3.2188 train_time:1940518ms step_avg:580.99ms
+step:3375/3700 val_loss:3.3021 train_time:1955214ms step_avg:581.04ms
+step:3400/3700 train_loss:3.2969 train_time:1969564ms step_avg:580.99ms
+step:3450/3700 train_loss:3.2812 train_time:1998681ms step_avg:581.01ms
+step:3500/3700 train_loss:3.2656 train_time:2027724ms step_avg:581.01ms
+step:3500/3700 val_loss:3.2902 train_time:2027900ms step_avg:581.06ms
+step:3550/3700 train_loss:3.2344 train_time:2056767ms step_avg:581.01ms
+step:3600/3700 train_loss:3.3438 train_time:2085810ms step_avg:581.01ms
+step:3625/3700 val_loss:3.2807 train_time:2100597ms step_avg:581.08ms
+step:3650/3700 train_loss:3.2656 train_time:2114944ms step_avg:581.03ms
+step:3700/3700 train_loss:3.2812 train_time:2143980ms step_avg:581.02ms
+step:3700/3700 val_loss:3.2777 train_time:2144156ms step_avg:581.07ms

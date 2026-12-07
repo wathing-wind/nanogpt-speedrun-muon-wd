@@ -1,0 +1,8 @@
+nowd_lr1.0           final val 0.00101 (+-0.00015)  ||W1|| at warm-down start 73.99  rel step 0.0030  cos(u_t,u_t-1) 0.677
+nowd_lr1.4           final val 0.00151 (+-0.00068)  ||W1|| at warm-down start 102.48  rel step 0.0030  cos(u_t,u_t-1) 0.680
+nowd_lr1.8           final val 0.00108 (+-0.00025)  ||W1|| at warm-down start 131.35  rel step 0.0030  cos(u_t,u_t-1) 0.677
+wd                   final val 0.00109 (+-0.00016)  ||W1|| at warm-down start 40.86  rel step 0.0054  cos(u_t,u_t-1) 0.661
+wd_until_warmdown    final val 0.00108 (+-0.00011)  ||W1|| at warm-down start 40.86  rel step 0.0054  cos(u_t,u_t-1) 0.661
+wd_in_warmdown       final val 0.00107 (+-0.00014)  ||W1|| at warm-down start 73.99  rel step 0.0030  cos(u_t,u_t-1) 0.677
+wd_mom0              final val 0.00127 (+-0.00049)  ||W1|| at warm-down start 9.14  rel step 0.0248  cos(u_t,u_t-1) -0.277
+predicted equilibrium norm for uncorrelated updates: 9.050966799187808

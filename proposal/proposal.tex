@@ -1,0 +1,116 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=2.0cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\setlist{nosep,leftmargin=1.4em}
+\setlength{\parskip}{3.5pt}
+\setlength{\parindent}{0pt}
+\usepackage{titlesec}
+\titlespacing*{\section}{0pt}{8pt}{2.5pt}
+\titleformat{\section}{\large\bfseries}{\thesection.}{0.4em}{}
+
+\begin{document}
+
+{\Large\bfseries Making the Modded NanoGPT Speedrun Faster on H100 GPUs and Ascend 910C NPUs}\\[2pt]
+ME2605 Training Neural Networks, updated project proposal \hfill Zilong Zhou, 260010018\\
+Direction A: improving the training of an existing task (with cross-hardware migration to Ascend 910C)
+\vspace{2pt}\hrule\vspace{4pt}
+
+\section{Task and baseline}
+
+The task is the modded NanoGPT speedrun: train a 124M-parameter GPT-2 model on FineWeb until its validation loss reaches
+3.28. The model size, dataset (FineWeb 10B shards, 10.5M validation tokens), and target loss are fixed by the speedrun rules,
+so progress is measured purely by training time. The upstream repository is \url{https://github.com/KellerJordan/modded-nanogpt},
+and the course's Ascend NPU fork is \url{https://gitcode.com/SLAI/modded-nanogpt-npu}.
+
+As my baseline I use record \#5 (\texttt{ModernArch}, October 2024), which already uses the Muon optimiser, squared ReLU in
+the MLP, QK-norm, rotary embeddings and zero-initialised output projections, trained for 5100 steps with a global batch of
+512 sequences of 1024 tokens. I chose this intermediate record because it is strong and clean, while still leaving meaningful
+room to study both systems bottlenecks and optimisation changes.
+
+Following the course's updated hardware provision, I evaluate the exact same task and baseline across two 4-card platforms:
+\begin{itemize}
+  \item \textbf{4$\times$ NVIDIA H100 80GB SXM} (NVLink, SenseCore, NGC PyTorch 25.06 / PyTorch 2.8, \texttt{torch.compile}).
+        Global batch 512 is matched with micro-batch 64 $\times$ 2 accumulation steps per GPU. Measured over three runs (excluding
+        validation and the first 10 warm-up steps), the baseline takes \textbf{25.6 minutes} ($1535\pm8$\,s, 302\,ms/step) and ends at
+        val loss 3.2795.
+  \item \textbf{4$\times$ Huawei Ascend 910C NPUs (8 dies, 64GB HBM/die)} on the Course Compute cluster
+        (\texttt{trainnn.work/course}, CANN 8.5.0, PyTorch 2.7.1 + \texttt{torch\_npu} 2.7.1.post2, HCCL). Starting from the
+        official NPU port \texttt{record\_005\_modern\_arch} (eager mode, micro-batch 32 $\times$ 2 accumulation steps per die across
+        8 dies), the baseline over three runs takes \textbf{81.2 minutes} ($4872\pm3$\,s, 957\,ms/step, 39.6\,GiB peak HBM)
+        and reaches mean val loss 3.2765.
+\end{itemize}
+My goal is to reach val loss $\le 3.28$ at least 10\% faster than the respective baseline on \emph{both} platforms, and to test
+which systems and optimisation findings transfer across architectures and which reverse.
+
+\section{Methods I intend to try}
+
+I start by profiling a single training step on each hardware platform, then work in two stages.
+
+\textbf{Stage 1: cheaper steps with the same training mathematics.}
+\begin{itemize}
+  \item \emph{Batched and distributed Newton--Schulz in Muon.} Record \#5 orthogonalises each of the 72 matrices separately
+        with five Newton--Schulz iterations, and every device repeats the full work. I group same-shape matrices into batched
+        products and split each group across ranks. On 8 Ascend dies, the 12 MLP matrices of each shape ($3072\times768$ and
+        $768\times3072$) do not divide evenly by 8, so I merge both orientations into one canonical $768\times3072$ batch of 24
+        matrices (giving 6 attention + 3 MLP matrices per die with zero padding).
+  \item \emph{Micro-batching vs.\ gradient accumulation and communication tuning.} On 4$\times$ H100 (80GB) I will remove
+        gradient accumulation (micro-batch 128) and sweep DDP bucket sizes (25--400\,MB), \texttt{gradient\_as\_bucket\_view},
+        fused momentum, and deferred loss logging. On 4$\times$ Ascend 910C (61.3\,GiB usable/die) I will explicitly re-test
+        micro-batch 32$\times$2 against 64$\times$1 and sweep HCCL DDP buckets instead of assuming H100 settings carry over.
+  \item \emph{Hardware-specific kernels.} On H100 I will check the SDPA backend (cuDNN vs.\ FlashAttention-2). On Ascend
+        910C, where the baseline runs eagerly without full-model \texttt{torch.compile}, I will ablate native CANN fused ops
+        from \texttt{modded-nanogpt-npu} (\texttt{npu\_\allowbreak fusion\_\allowbreak attention},
+        \texttt{npu\_\allowbreak rotary\_\allowbreak mul}, \texttt{npu\_\allowbreak rms\_\allowbreak norm}, compiled
+        residual+RMSNorm and $\mathrm{ReLU}^2$, fused QKV, and \texttt{npu\_\allowbreak cross\_\allowbreak entropy\_\allowbreak loss})
+        step by step so every millisecond saved is accounted for.
+\end{itemize}
+
+\textbf{Stage 2: fewer steps and mechanism analysis.} Ideas borrowed from later speedrun records or papers will be explicitly
+attributed; my own work is the controlled evaluation, ablations, cross-hardware adaptation, and mechanism study.
+\begin{itemize}
+  \item \emph{Logit soft-capping} ($c\tanh(z/c)$, Gemma~2 / record \#9) and a comparison against PaLM z-loss to separate
+        normaliser control from logit-spread saturation. Because 50k-vocab logits dominate memory traffic without Inductor
+        fusion, I will compare fp32 vs.\ compiled bfloat16 soft-capping (and chunked head+CE) on Ascend 910C.
+  \item \emph{Muon momentum warm-up} (0.85$\to$0.95, record \#9), \emph{U-net skip connections} (record \#11), learning-rate
+        re-tuning, and warm-down length/shape tuning (comparing linear vs.\ $1-\sqrt{t}$ decay).
+  \item \emph{Decoupled weight decay on Muon matrices (my own focus).} Because Muon updates have fixed orthogonal scale,
+        unconstrained weight norms grow steadily and shrink the effective learning rate. I will scan the decay strength, test it
+        both on the full recipe and on the unchanged record \#5 baseline, split the decay between attention and MLP matrices,
+        test whether static MLP learning-rate scaling without decay can substitute for weight decay, and log layer-wise weight
+        norms and activation RMS on \emph{both} H100 and Ascend 910C to verify the mechanism directly.
+\end{itemize}
+
+Because run-to-run loss noise is roughly $\pm0.0025$, I will only accept a headline configuration when every one of at least
+three independent runs finishes at $\le 3.28$, and I will also report one-sided $t$-tests and negative results.
+
+\section{Compute needed}
+
+\begin{itemize}
+  \item \textbf{4$\times$ H100 80GB} (SenseCore, plus 1$\times$ H100 for profiling and quick checks): used for the broad
+        ablation grid, learning-rate/schedule sweeps, and negative-result checks ($\approx 40$ GPU-hours/week during exploration).
+  \item \textbf{4$\times$ Ascend 910C (8 dies)} on the Course Compute training pool (\texttt{trainnn.work/course}, 1 active job
+        at a time, 4 physical cards per job), plus the shared debug nodes (\texttt{atlas-10/11}) only for short single-die
+        micro-benchmarks and smoke tests under the 1-hour debug limit. Each full run takes 35--82 minutes; I estimate $\approx
+        35$--45 card-hours total to complete the 18-case Stage 1 ablation sweep, multi-seed baseline/Stage 1/Stage 2 runs, and
+        the weight-norm and MLP-learning-rate mechanism experiments on 910C.
+\end{itemize}
+
+\section{Risks and fallback}
+
+\begin{itemize}
+  \item \emph{Pre-emption and scheduler interruptions.} Both shared clusters can interrupt or lose heartbeat on long jobs.
+        Both my CUDA and NPU training scripts save atomic checkpoints (model, optimisers, schedulers, loader offset, and elapsed
+        training clock) every 500--1000 steps and resume cleanly without timing post-resume warm-up steps.
+  \item \emph{NPU memory and kernel pitfalls.} Each Ascend 910C die has 61.3\,GiB usable HBM versus 80\,GB on H100, and eager
+        fp32 logits at 50k vocabulary easily exceed HBM when micro-batch size or soft-capping is added naively. Keeping
+        micro-batch 32$\times$2 and compiling bf16 soft-capping into \texttt{npu\_cross\_entropy\_loss} avoids OOM and restores
+        step speed.
+  \item \emph{Independent fallback paths.} Stage 1 (cheaper steps with identical math) and Stage 2 (fewer steps) are
+        independent; either stage alone exceeds the 10\% target on both H100 and Ascend 910C.
+\end{itemize}
+
+\end{document}
